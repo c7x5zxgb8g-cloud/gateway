@@ -1,0 +1,601 @@
+name: Antigravity Protocol Watch
+
+on:
+  schedule:
+    # Run daily at 02:00 UTC to detect upstream wire-protocol metadata changes.
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      from_tag:
+        description: 'Baseline upstream tag to compare from (defaults to vars.AGM_LAST_CHECKED_TAG or previous release)'
+        required: false
+        type: string
+      to_tag:
+        description: 'Target upstream tag to compare to (defaults to latest upstream release)'
+        required: false
+        type: string
+      dry_run:
+        description: 'Preview classification and issue body in job summary without creating an Issue'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: antigravity-protocol-watch-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+  actions: read
+
+jobs:
+  watch:
+    name: Watch upstream Antigravity protocol signals
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Compare high-signal protocol paths and open clean-room tracking issue
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          UPSTREAM_REPO: ${{ vars.AGM_UPSTREAM_REPO || 'lbjlaq/Antigravity-Manager' }}
+          VAR_LAST_CHECKED_TAG: ${{ vars.AGM_LAST_CHECKED_TAG }}
+          INPUT_FROM_TAG: ${{ inputs.from_tag }}
+          INPUT_TO_TAG: ${{ inputs.to_tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          API_BASE = "https://api.github.com"
+          REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+          TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/+~-]{0,127}$")
+
+          # Strictly allowlisted 6 high-signal protocol path groups (7 files total).
+          # All desktop/UI/Tauri/Claude/Codex/unrelated paths are ignored to stay noise-free.
+          HIGH_SIGNAL_SPECS = {
+              "src-tauri/src/constants.rs": {
+                  "group": 1,
+                  "category": "hot_config",
+                  "label": "Hub version / CL / UA / endpoint constants",
+                  "target": "`antigravity_protocol_spec` (`client_identity`, `endpoints`), `backend/internal/pkg/antigravity/oauth.go`",
+              },
+              "src-tauri/resources/official_models.json": {
+                  "group": 2,
+                  "category": "hot_config",
+                  "label": "Official model catalog & placeholder enums",
+                  "target": "`antigravity_protocol_spec` (`models.default_mapping`, `models.placeholder_enum_map`)",
+              },
+              "src-tauri/resources/model_specs.json": {
+                  "group": 2,
+                  "category": "hot_config",
+                  "label": "Model specification metadata & thinking capabilities",
+                  "target": "`antigravity_protocol_spec` (`models`, `thinking_wire`)",
+              },
+              "src-tauri/src/proxy/common/model_gate.rs": {
+                  "group": 3,
+                  "category": "hot_config",
+                  "label": "Model retirement / gating / fallback rules",
+                  "target": "`antigravity_protocol_spec` (`models.retired_patterns`, `models.fallback_model`, `models.web_search_fallback_model`)",
+              },
+              "src-tauri/src/proxy/pipeline/inbound.rs": {
+                  "group": 4,
+                  "category": "structural",
+                  "label": "Inbound request envelope / thinking / tool pipeline",
+                  "target": "`backend/internal/pkg/antigravity/gemini_types.go`, `request_transformer.go`",
+              },
+              "src-tauri/src/proxy/upstream/client.rs": {
+                  "group": 5,
+                  "category": "structural",
+                  "label": "Upstream transport / routing / empty-stop handling",
+                  "target": "`backend/internal/pkg/antigravity/oauth.go`, `response_transformer.go`, `stream_transformer.go`, `backend/internal/service/antigravity_gateway_*.go`",
+              },
+              "src-tauri/src/proxy/common/json_schema.rs": {
+                  "group": 6,
+                  "category": "structural",
+                  "label": "JSON Schema cleaning & union flattening",
+                  "target": "`backend/internal/pkg/antigravity/schema_cleaner.go`",
+              },
+          }
+
+          FORBIDDEN_CONTENT_PATTERNS = [
+              ("diff hunk header", re.compile(r"(?m)^@@\s+-\d+")),
+              ("git diff header", re.compile(r"(?m)^diff --git\s+")),
+              ("unified diff file marker", re.compile(r"(?m)^(\+\+\+\s+b/|---\s+a/)")),
+              ("rust code fence", re.compile(r"(?i)```\s*(rust|rs)\b")),
+              ("rust source snippet", re.compile(r"(?m)^\s*(pub\s+(async\s+)?fn\s+|pub\s+struct\s+|impl(<|\s)|use\s+crate::)")),
+          ]
+
+
+          def write_summary(markdown: str) -> None:
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write(markdown.rstrip() + "\n\n")
+
+
+          def validate_repo(repo: str, name: str) -> str:
+              value = repo.strip()
+              if not REPO_RE.match(value) or ".." in value:
+                  raise ValueError(f"Invalid {name} repository format: {value!r}")
+              return value
+
+
+          def validate_tag(tag: str, name: str) -> str:
+              value = tag.strip()
+              if not value:
+                  return ""
+              if not TAG_RE.match(value) or ".." in value:
+                  raise ValueError(f"Invalid {name} tag format: {value!r}")
+              return value
+
+
+          def github_request(method: str, path: str, token: str, payload=None, allow_404: bool = False):
+              url = f"{API_BASE}{path}"
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "sub2api-antigravity-protocol-watch",
+              }
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+
+              data = None
+              if payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  headers["Content-Type"] = "application/json; charset=utf-8"
+
+              last_err = None
+              for attempt in range(3):
+                  req = urllib.request.Request(url, data=data, headers=headers, method=method)
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          raw = resp.read().decode("utf-8")
+                          return json.loads(raw) if raw else {}
+                  except urllib.error.HTTPError as exc:
+                      if allow_404 and exc.code == 404:
+                          return None
+                      if exc.code in (500, 502, 503, 504) and attempt < 2:
+                          time.sleep(2 ** attempt)
+                          last_err = exc
+                          continue
+                      detail = ""
+                      try:
+                          err_body = exc.read().decode("utf-8", errors="replace")
+                          err_json = json.loads(err_body)
+                          detail = err_json.get("message", "")
+                      except Exception:
+                          detail = ""
+                      raise RuntimeError(f"GitHub API {method} {path} failed with HTTP {exc.code}: {detail}") from None
+                  except urllib.error.URLError as exc:
+                      if attempt < 2:
+                          time.sleep(2 ** attempt)
+                          last_err = exc
+                          continue
+                      raise RuntimeError(f"GitHub API {method} {path} network error: {exc.reason}") from None
+
+              raise RuntimeError(f"GitHub API {method} {path} failed after retries: {last_err}")
+
+
+          def fetch_releases(upstream_repo: str, token: str):
+              raw_releases = github_request("GET", f"/repos/{upstream_repo}/releases?per_page=20", token)
+              non_draft = [r for r in raw_releases if not r.get("draft") and r.get("tag_name")]
+              stable = [r for r in non_draft if not r.get("prerelease")]
+              return stable if stable else non_draft
+
+
+          def resolve_tags(upstream_repo: str, token: str, input_from: str, input_to: str, var_last_checked: str):
+              releases = fetch_releases(upstream_repo, token)
+              release_by_tag = {r["tag_name"]: r for r in releases}
+
+              if input_to:
+                  to_tag = input_to
+                  rel = release_by_tag.get(to_tag)
+                  if rel is None:
+                      quoted = urllib.parse.quote(to_tag, safe="")
+                      rel = github_request("GET", f"/repos/{upstream_repo}/releases/tags/{quoted}", token, allow_404=True)
+                  release_url = (rel or {}).get("html_url") or f"https://github.com/{upstream_repo}/releases/tag/{urllib.parse.quote(to_tag, safe='')}"
+              else:
+                  if not releases:
+                      return None, None, None, "no_upstream_releases"
+                  to_tag = validate_tag(releases[0]["tag_name"], "latest release")
+                  release_url = releases[0].get("html_url") or f"https://github.com/{upstream_repo}/releases/tag/{urllib.parse.quote(to_tag, safe='')}"
+
+              if input_from:
+                  return input_from, to_tag, release_url, "workflow_dispatch input (`from_tag`)"
+
+              if var_last_checked:
+                  return var_last_checked, to_tag, release_url, "repository variable (`vars.AGM_LAST_CHECKED_TAG`)"
+
+              # Gracefully handle unset AGM_LAST_CHECKED_TAG: compare against previous release if available,
+              # otherwise record baseline cleanly without opening a noisy issue.
+              release_tags = [r["tag_name"] for r in releases]
+              prev_tag = ""
+              if to_tag in release_tags:
+                  idx = release_tags.index(to_tag)
+                  if idx + 1 < len(release_tags):
+                      prev_tag = release_tags[idx + 1]
+              elif release_tags:
+                  for candidate in release_tags:
+                      if candidate != to_tag:
+                          prev_tag = candidate
+                          break
+
+              if not prev_tag:
+                  return None, to_tag, release_url, "baseline_recorded"
+
+              prev_tag = validate_tag(prev_tag, "previous release")
+              return prev_tag, to_tag, release_url, "previous upstream release (`vars.AGM_LAST_CHECKED_TAG` unset)"
+
+
+          def fetch_compare_metadata(upstream_repo: str, from_tag: str, to_tag: str, token: str):
+              q_from = urllib.parse.quote(from_tag, safe="")
+              q_to = urllib.parse.quote(to_tag, safe="")
+              data = github_request("GET", f"/repos/{upstream_repo}/compare/{q_from}...{q_to}", token)
+
+              # CLEAN-ROOM: Explicitly project ONLY objective file metadata.
+              # Never read, store, log, or forward `patch`, `contents_url`, `raw_url`, or Rust source code.
+              files_meta = []
+              for entry in data.get("files") or []:
+                  files_meta.append({
+                      "filename": str(entry.get("filename") or ""),
+                      "previous_filename": str(entry.get("previous_filename") or ""),
+                      "status": str(entry.get("status") or "modified"),
+                      "additions": int(entry.get("additions") or 0),
+                      "deletions": int(entry.get("deletions") or 0),
+                      "changes": int(entry.get("changes") or 0),
+                  })
+
+              return {
+                  "status": str(data.get("status") or ""),
+                  "ahead_by": int(data.get("ahead_by") or 0),
+                  "behind_by": int(data.get("behind_by") or 0),
+                  "total_commits": int(data.get("total_commits") or 0),
+                  "files": files_meta,
+                  "compare_url": f"https://github.com/{upstream_repo}/compare/{q_from}...{q_to}",
+              }
+
+
+          def filter_high_signal(files_meta):
+              matched = []
+              seen_paths = set()
+              for entry in files_meta:
+                  candidate = None
+                  if entry["filename"] in HIGH_SIGNAL_SPECS:
+                      candidate = entry["filename"]
+                  elif entry["previous_filename"] in HIGH_SIGNAL_SPECS:
+                      candidate = entry["previous_filename"]
+                  if candidate and candidate not in seen_paths:
+                      seen_paths.add(candidate)
+                      spec = HIGH_SIGNAL_SPECS[candidate]
+                      matched.append({
+                          "path": candidate,
+                          "current_path": entry["filename"],
+                          "status": entry["status"],
+                          "additions": entry["additions"],
+                          "deletions": entry["deletions"],
+                          "group": spec["group"],
+                          "category": spec["category"],
+                          "label": spec["label"],
+                          "target": spec["target"],
+                      })
+              matched.sort(key=lambda item: (item["group"], item["path"]))
+              return matched
+
+
+          def build_hot_config_patch_template(hot_items) -> str:
+              paths = {item["path"] for item in hot_items}
+              ops = []
+              if "src-tauri/src/constants.rs" in paths:
+                  ops.extend([
+                      {"op": "replace", "path": "/client_identity/hub_version", "value": "<verify-from-objective-wire-spec>"},
+                      {"op": "replace", "path": "/client_identity/hub_cl", "value": "<verify-from-objective-wire-spec>"},
+                      {"op": "replace", "path": "/client_identity/ua_template", "value": "<verify-if-changed>"},
+                      {"op": "replace", "path": "/endpoints/fallback_order", "value": ["<verify-if-changed>"]},
+                  ])
+              if "src-tauri/resources/official_models.json" in paths or "src-tauri/resources/model_specs.json" in paths:
+                  ops.extend([
+                      {"op": "add", "path": "/models/default_mapping/<model-id>", "value": "<verify-target-model>"},
+                      {"op": "add", "path": "/models/placeholder_enum_map/<placeholder-enum>", "value": "<verify-model-id>"},
+                  ])
+              if "src-tauri/src/proxy/common/model_gate.rs" in paths:
+                  ops.extend([
+                      {"op": "replace", "path": "/models/retired_patterns", "value": ["<verify-retired-model-patterns>"]},
+                      {"op": "replace", "path": "/models/fallback_model", "value": "<verify-if-changed>"},
+                      {"op": "replace", "path": "/models/web_search_fallback_model", "value": "<verify-if-changed>"},
+                  ])
+
+              patch_json = json.dumps(ops, indent=2)
+              return "\n".join([
+                  "### A. Hot-Config Parameter Update (`antigravity_protocol_spec`)",
+                  "",
+                  "Changes detected in parameter/catalog paths. Verify objective Google wire-protocol values independently, then apply a hot update to the `antigravity_protocol_spec` admin setting (no Go code release required unless schema fields changed).",
+                  "",
+                  "**RFC 6902 JSON Patch Template** (remove unchanged operations before applying):",
+                  "",
+                  "```json",
+                  patch_json,
+                  "```",
+                  "",
+                  "- Verify `ANTIGRAVITY_*` environment variable overrides still take precedence when set.",
+                  "- Validate the resulting JSON with `ValidateProtocolSpec` before rolling out to production.",
+              ])
+
+
+          def build_structural_spec_template(structural_items, to_tag: str) -> str:
+              target_lines = []
+              for item in structural_items:
+                  target_lines.append(f"- Signal `{item['path']}` ({item['label']}) -> inspect/update {item['target']}")
+
+              return "\n".join([
+                  "### B. Structural / Pipeline Go Clean-Room Implementation Spec",
+                  "",
+                  "Changes detected in proxy pipeline/transport/schema paths. Draft an independent Go specification below based solely on objective Google wire-protocol behavior:",
+                  "",
+                  "**Target `sub2api` Packages**",
+                  *target_lines,
+                  "",
+                  "**Independent Wire-Protocol Specification (fill during triage)**",
+                  "- **Objective Protocol Requirement**: Describe the Google Cloud Code / Gemini wire-protocol behavior change (JSON field order, thinking level wire encoding, schema constraints, endpoint routing, or empty-stop semantics).",
+                  "- **Go Design Boundary**: Keep wire-protocol structs and transforms in `backend/internal/pkg/antigravity` with resolver callbacks (`SetProtocolSpecResolver`); keep account/setting orchestration in `backend/internal/service`.",
+                  "- **Backward Compatibility & Rollout**: Note feature flags, `antigravity_protocol_spec` defaults, and existing client compatibility.",
+                  "",
+                  "**Mandatory Clean-Room Self-Check Checklist**",
+                  "- [ ] Zero Rust source code, comments, or diff hunks copied or line-by-line translated from `Antigravity-Manager` (CC BY-NC-SA 4.0)",
+                  "- [ ] Specification authored from objective wire-protocol facts before writing Go implementation",
+                  "- [ ] Zero circular imports (`backend/internal/pkg/antigravity` MUST NOT import `internal/service` or `internal/repository`)",
+                  "- [ ] `ANTIGRAVITY_*` environment variable override precedence preserved",
+                  "- [ ] Unit tests (`//go:build unit`) added/updated and passing via `cd backend && go test -tags=unit -race ./internal/pkg/antigravity/... ./internal/service/... ./internal/domain/...`",
+                  f"- [ ] Baseline repository variable updated after triage: `gh variable set AGM_LAST_CHECKED_TAG --body \"{to_tag}\"`",
+              ])
+
+
+          def build_issue(upstream_repo: str, from_tag: str, to_tag: str, release_url: str, compare_meta: dict, baseline_source: str, matched):
+              hot_items = [m for m in matched if m["category"] == "hot_config"]
+              structural_items = [m for m in matched if m["category"] == "structural"]
+
+              categories = []
+              if hot_items:
+                  categories.append("hot-config")
+              if structural_items:
+                  categories.append("structural")
+              classification = " + ".join(categories)
+
+              title = f"[Protocol Watch] Antigravity-Manager {to_tag}: {classification} changes"
+              marker = f"<!-- agm-protocol-watch:tag={to_tag} -->"
+
+              ignored_count = max(0, len(compare_meta["files"]) - len(matched))
+              truncated_note = ""
+              if len(compare_meta["files"]) >= 300:
+                  truncated_note = "\n> **Note**: GitHub Compare API returned 300 files (API truncation cap). Verify whether additional high-signal files changed in this range.\n"
+
+              rows = []
+              for item in matched:
+                  cat_badge = "Hot-Config (`antigravity_protocol_spec`)" if item["category"] == "hot_config" else "Structural / Pipeline (Go Clean-Room)"
+                  path_display = f"`{item['path']}`"
+                  if item["current_path"] and item["current_path"] != item["path"]:
+                      path_display = f"`{item['path']}` -> `{item['current_path']}`"
+                  rows.append(
+                      f"| {path_display} | {cat_badge} | `{item['status']}` | `+{item['additions']} / -{item['deletions']}` | {item['target']} |"
+                  )
+
+              sections = [
+                  marker,
+                  "> **Clean-Room Compliance Notice**: Upstream `Antigravity-Manager` is licensed under **CC BY-NC-SA 4.0**. "
+                  "Do **NOT** copy, quote, paste diff hunks, or translate Rust source code/comments into this issue, pull requests, or `sub2api` source files. "
+                  "Only objective wire-protocol facts (endpoints, version strings, model IDs, JSON wire behavior) may inform independent Go implementations or `antigravity_protocol_spec` updates.",
+                  "",
+                  "### Release & Signal Metadata",
+                  f"- **Upstream Repository**: `{upstream_repo}`",
+                  f"- **Release Tag**: [`{to_tag}`]({release_url})",
+                  f"- **Compared Range**: [`{from_tag}...{to_tag}`]({compare_meta['compare_url']}) ({compare_meta['total_commits']} commits)",
+                  f"- **Baseline Source**: {baseline_source}",
+                  f"- **Classification**: `{classification}`",
+                  f"- **Noise Filtering**: `{len(matched)}` high-signal protocol file(s) matched; `{ignored_count}` non-protocol file(s) ignored",
+                  truncated_note.rstrip(),
+                  "",
+                  "| High-Signal Path | Classification | Git Status | Line Delta (Metadata Only) | Target `sub2api` Area |",
+                  "| --- | --- | --- | --- | --- |",
+                  *rows,
+                  "",
+              ]
+
+              if hot_items:
+                  sections.append(build_hot_config_patch_template(hot_items))
+                  sections.append("")
+
+              if structural_items:
+                  sections.append(build_structural_spec_template(structural_items, to_tag))
+                  sections.append("")
+
+              sections.extend([
+                  "### Baseline Advancement (Post-Triage)",
+                  "After triaging or landing the required updates, advance the repository baseline variable so subsequent scheduled runs compare from this tag:",
+                  "```bash",
+                  f"gh variable set AGM_LAST_CHECKED_TAG --body \"{to_tag}\"",
+                  "```",
+              ])
+
+              body = "\n".join(line for line in sections if line is not None).strip() + "\n"
+              return title, body, marker, classification
+
+
+          def assert_clean_room(body: str) -> None:
+              for label, pattern in FORBIDDEN_CONTENT_PATTERNS:
+                  if pattern.search(body):
+                      raise RuntimeError(
+                          f"Clean-Room guardrail blocked issue creation: detected forbidden pattern ({label})."
+                      )
+
+
+          def find_existing_open_issue(repo: str, to_tag: str, marker: str, token: str):
+              title_prefix = f"[Protocol Watch] Antigravity-Manager {to_tag}:"
+              for page in range(1, 11):
+                  issues = github_request(
+                      "GET",
+                      f"/repos/{repo}/issues?state=open&per_page=100&page={page}",
+                      token,
+                  )
+                  if not issues:
+                      break
+                  for issue in issues:
+                      if "pull_request" in issue:
+                          continue
+                      issue_body = issue.get("body") or ""
+                      issue_title = issue.get("title") or ""
+                      if marker in issue_body or issue_title.startswith(title_prefix):
+                          return issue
+                  if len(issues) < 100:
+                      break
+              return None
+
+
+          def create_issue(repo: str, title: str, body: str, token: str):
+              payload = {
+                  "title": title,
+                  "body": body,
+                  "labels": ["antigravity", "protocol-watch"],
+              }
+              try:
+                  return github_request("POST", f"/repos/{repo}/issues", token, payload=payload)
+              except RuntimeError as exc:
+                  # Fallback without labels if repository permissions/settings reject label auto-creation.
+                  if "HTTP 422" in str(exc):
+                      return github_request(
+                          "POST",
+                          f"/repos/{repo}/issues",
+                          token,
+                          payload={"title": title, "body": body},
+                      )
+                  raise
+
+
+          def main() -> int:
+              token = os.environ.get("GITHUB_TOKEN", "")
+              target_repo = validate_repo(os.environ.get("GITHUB_REPOSITORY", ""), "GITHUB_REPOSITORY")
+              upstream_repo = validate_repo(
+                  os.environ.get("UPSTREAM_REPO", "lbjlaq/Antigravity-Manager"),
+                  "UPSTREAM_REPO",
+              )
+              input_from = validate_tag(os.environ.get("INPUT_FROM_TAG", ""), "from_tag")
+              input_to = validate_tag(os.environ.get("INPUT_TO_TAG", ""), "to_tag")
+              var_last_checked = validate_tag(os.environ.get("VAR_LAST_CHECKED_TAG", ""), "AGM_LAST_CHECKED_TAG")
+              dry_run = os.environ.get("INPUT_DRY_RUN", "").strip().lower() == "true"
+
+              from_tag, to_tag, release_url, baseline_source = resolve_tags(
+                  upstream_repo, token, input_from, input_to, var_last_checked
+              )
+
+              if baseline_source == "no_upstream_releases":
+                  msg = f"No published releases found on `{upstream_repo}`. Exiting cleanly."
+                  print(msg)
+                  write_summary(f"## Antigravity Protocol Watch\n\n{msg}")
+                  return 0
+
+              if baseline_source == "baseline_recorded":
+                  msg = (
+                      f"`vars.AGM_LAST_CHECKED_TAG` is unset and no prior upstream release exists before `{to_tag}`.\n\n"
+                      f"Record the initial baseline with:\n"
+                      f"```bash\ngh variable set AGM_LAST_CHECKED_TAG --body \"{to_tag}\"\n```"
+                  )
+                  print(f"Baseline recorded at {to_tag}; no prior release to compare.")
+                  write_summary(f"## Antigravity Protocol Watch — Initial Baseline\n\n{msg}")
+                  return 0
+
+              if from_tag == to_tag:
+                  msg = f"Upstream `{upstream_repo}` is already at checked tag `{to_tag}`. No action needed."
+                  print(msg)
+                  write_summary(f"## Antigravity Protocol Watch — Up To Date\n\n{msg}")
+                  return 0
+
+              compare_meta = fetch_compare_metadata(upstream_repo, from_tag, to_tag, token)
+              if compare_meta["status"] == "identical":
+                  msg = f"Compare `{from_tag}...{to_tag}` is identical. No action needed."
+                  print(msg)
+                  write_summary(f"## Antigravity Protocol Watch — Identical\n\n{msg}")
+                  return 0
+
+              if compare_meta["status"] == "behind" and not input_from:
+                  msg = (
+                      f"Baseline tag `{from_tag}` is already ahead of target tag `{to_tag}` "
+                      f"(compare status: `behind`). Skipping issue creation."
+                  )
+                  print(msg)
+                  write_summary(f"## Antigravity Protocol Watch — Baseline Ahead\n\n{msg}")
+                  return 0
+
+              matched = filter_high_signal(compare_meta["files"])
+              total_files = len(compare_meta["files"])
+              if not matched:
+                  msg = (
+                      f"Compared `{from_tag}...{to_tag}` on `{upstream_repo}` ({total_files} changed file(s)).\n\n"
+                      f"**0 high-signal protocol paths changed** — exiting cleanly without opening an Issue.\n\n"
+                      f"You may advance the baseline with:\n"
+                      f"```bash\ngh variable set AGM_LAST_CHECKED_TAG --body \"{to_tag}\"\n```"
+                  )
+                  print(f"No high-signal protocol paths changed between {from_tag} and {to_tag} ({total_files} non-protocol files ignored).")
+                  write_summary(f"## Antigravity Protocol Watch — No Protocol Signal\n\n{msg}")
+                  return 0
+
+              title, body, marker, classification = build_issue(
+                  upstream_repo=upstream_repo,
+                  from_tag=from_tag,
+                  to_tag=to_tag,
+                  release_url=release_url,
+                  compare_meta=compare_meta,
+                  baseline_source=baseline_source,
+                  matched=matched,
+              )
+
+              # Defense-in-depth Clean-Room verification before any output/POST.
+              assert_clean_room(body)
+
+              existing = find_existing_open_issue(target_repo, to_tag, marker, token)
+              if existing:
+                  existing_num = existing.get("number")
+                  existing_url = existing.get("html_url")
+                  msg = (
+                      f"Open tracking issue already exists for `{to_tag}`: "
+                      f"[#{existing_num}]({existing_url}). Skipping duplicate creation."
+                  )
+                  print(f"Deduplicated: open issue #{existing_num} already tracks {to_tag} ({existing_url}).")
+                  write_summary(f"## Antigravity Protocol Watch — Deduplicated\n\n{msg}")
+                  return 0
+
+              if dry_run:
+                  print(f"[DRY RUN] Would create issue in {target_repo}: {title}")
+                  print(body)
+                  write_summary(
+                      f"## Antigravity Protocol Watch — Dry Run\n\n"
+                      f"- **Would create**: `{title}`\n"
+                      f"- **Classification**: `{classification}`\n\n"
+                      f"---\n\n{body}"
+                  )
+                  return 0
+
+              created = create_issue(target_repo, title, body, token)
+              issue_num = created.get("number")
+              issue_url = created.get("html_url")
+              print(f"Created tracking issue #{issue_num}: {issue_url}")
+              write_summary(
+                  f"## Antigravity Protocol Watch — Issue Created\n\n"
+                  f"- **Issue**: [#{issue_num}]({issue_url})\n"
+                  f"- **Range**: `{from_tag}...{to_tag}`\n"
+                  f"- **Classification**: `{classification}`\n"
+                  f"- **High-Signal Files**: `{len(matched)}` (ignored `{total_files - len(matched)}`)"
+              )
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PYEOF

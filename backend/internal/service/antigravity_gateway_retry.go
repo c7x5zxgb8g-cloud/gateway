@@ -46,28 +46,101 @@ type antigravityRetryLoopResult struct {
 	resp *http.Response
 }
 
+const (
+	antigravityForwardBaseURLCompatEnv = "ANTIGRAVITY_FORWARD_BASE_URL"
+	antigravityBaseURLCompatEnv        = "ANTIGRAVITY_BASE_URL"
+)
+
+func antigravityForwardEnvOverride() string {
+	for _, key := range []string{
+		antigravityForwardBaseURLEnv,
+		antigravityForwardBaseURLCompatEnv,
+		antigravityBaseURLCompatEnv,
+	} {
+		if val := strings.TrimSpace(os.Getenv(key)); val != "" {
+			return val
+		}
+	}
+	return ""
+}
+
+func antigravityBaseURLsOverriddenForTest() bool {
+	def := antigravity.DefaultProtocolSpec()
+	if len(antigravity.BaseURLs) != 2 {
+		return true
+	}
+	return antigravity.BaseURLs[0] != def.Endpoints.ProdURL || antigravity.BaseURLs[1] != def.Endpoints.DailyURL
+}
+
 // resolveAntigravityForwardBaseURL 解析转发用 base URL。
 //
-// 显式环境变量优先。未配置时，LoadCodeAssist 返回 paidTier 的付费账号使用
-// daily 端点，其他账号继续使用生产端点，避免免费账号的 OAuth token 出现 401。
+// 优先级：
+//  1. 环境变量覆盖（GATEWAY_ANTIGRAVITY_FORWARD_BASE_URL > ANTIGRAVITY_FORWARD_BASE_URL > ANTIGRAVITY_BASE_URL），
+//     支持模式名（prod/daily/sandbox）或直接 http(s) URL。
+//  2. ProtocolSpec（Endpoints.DefaultMode / ProdURL / DailyURL / SandboxURL / FallbackOrder）：
+//     auto_by_tier 模式下 paidTier 账号优先 daily，其余账号优先 prod，避免免费账号 OAuth token 401。
 //
-// 历史上这里改用 ForwardBaseURLs()（把 daily/sandbox 排到首位）并默认取首个地址，
-// 导致网关把带生产 OAuth token 的请求发到 daily-cloudcode-pa.sandbox.googleapis.com，
-// 上游拒绝 → 账号被 401「Invalid bearer token」/502 打入临时不可调度且无法恢复
-// （见 #3611 / #2962）。后台「测试连接」用的是生产端点，所以「测试成功但网关 401」。
+// 若测试显式覆盖了包级 antigravity.BaseURLs，则保持测试隔离返回覆盖地址。
 func resolveAntigravityForwardBaseURL(account *Account) string {
-	baseURLs := antigravity.BaseURLs
-	if len(baseURLs) == 0 {
+	return resolveAntigravityForwardBaseURLWithContext(context.Background(), account)
+}
+
+func resolveAntigravityForwardBaseURLWithContext(ctx context.Context, account *Account) string {
+	urls := resolveAntigravityForwardBaseURLsWithContext(ctx, account)
+	if len(urls) == 0 {
 		return ""
 	}
-	mode := strings.ToLower(strings.TrimSpace(os.Getenv(antigravityForwardBaseURLEnv)))
-	if (mode == "daily" || mode == "sandbox") && len(baseURLs) > 1 {
-		return baseURLs[1]
+	return urls[0]
+}
+
+func resolveAntigravityForwardBaseURLsWithContext(ctx context.Context, account *Account) []string {
+	spec := antigravity.ResolveProtocolSpec(ctx)
+	envVal := antigravityForwardEnvOverride()
+	lowerEnv := strings.ToLower(envVal)
+
+	// 1. 最高优先级：环境变量直接指定 http(s) URL
+	if strings.HasPrefix(lowerEnv, "http://") || strings.HasPrefix(lowerEnv, "https://") {
+		return []string{strings.TrimRight(envVal, "/")}
 	}
-	if mode == "" && accountHasAntigravityPaidTier(account) && len(baseURLs) > 1 {
-		return baseURLs[1]
+
+	// 测试覆写了包级 antigravity.BaseURLs 时，保持与历史测试一致的隔离语义
+	if antigravityBaseURLsOverriddenForTest() {
+		baseURLs := antigravity.BaseURLs
+		if len(baseURLs) == 0 {
+			return nil
+		}
+		effectiveMode := lowerEnv
+		if effectiveMode == "" {
+			effectiveMode = strings.ToLower(strings.TrimSpace(spec.Endpoints.DefaultMode))
+		}
+		preferDaily := effectiveMode == antigravity.ProtocolEndpointModeDaily ||
+			effectiveMode == "sandbox" ||
+			((effectiveMode == "" || effectiveMode == antigravity.ProtocolEndpointModeAutoByTier) && accountHasAntigravityPaidTier(account))
+		if preferDaily && len(baseURLs) > 1 {
+			out := make([]string, 0, len(baseURLs))
+			out = append(out, baseURLs[1], baseURLs[0])
+			out = append(out, baseURLs[2:]...)
+			return out
+		}
+		return append([]string(nil), baseURLs...)
 	}
-	return baseURLs[0]
+
+	// 2. 环境变量指定模式名（prod / daily / sandbox）
+	switch lowerEnv {
+	case antigravity.ProtocolEndpointModeProd, antigravity.ProtocolEndpointModeDaily, "sandbox":
+		return spec.ResolveBaseURLs(lowerEnv)
+	}
+
+	// 3. ProtocolSpec 决定路由模式与 FallbackOrder
+	mode := strings.ToLower(strings.TrimSpace(spec.Endpoints.DefaultMode))
+	if mode == "" || mode == antigravity.ProtocolEndpointModeAutoByTier {
+		if accountHasAntigravityPaidTier(account) {
+			mode = antigravity.ProtocolEndpointModeDaily
+		} else {
+			mode = antigravity.ProtocolEndpointModeProd
+		}
+	}
+	return spec.ResolveBaseURLs(mode)
 }
 
 func accountHasAntigravityPaidTier(account *Account) bool {
@@ -572,7 +645,7 @@ func (s *AntigravityGatewayService) antigravityRetryLoop(p antigravityRetryLoopP
 		}
 	}
 
-	baseURL := resolveAntigravityForwardBaseURL(p.account)
+	baseURL := resolveAntigravityForwardBaseURLWithContext(p.ctx, p.account)
 	if baseURL == "" {
 		return nil, errors.New("no antigravity forward base url configured")
 	}

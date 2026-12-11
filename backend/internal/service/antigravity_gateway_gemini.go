@@ -88,7 +88,7 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 
 	// 裸模型名（gemini-3.8-flash）按 thinkingConfig 解析到 -low/-medium/-high 变体；
 	// 裸名有显式映射时保持原行为。
-	mappedModel := s.getMappedModelForThinkingLevel(account, originalModel, geminiThinkingLevelFromBody(body))
+	mappedModel := s.getMappedModelForThinkingLevel(account, originalModel, geminiThinkingLevelFromBodyWithContext(ctx, body))
 	if mappedModel != "" && mappedModel != originalModel {
 		logger.LegacyPrintf("service.antigravity_gateway", "%s mapped Gemini model %s to %s", prefix, originalModel, mappedModel)
 	}
@@ -131,12 +131,17 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 		return nil, s.writeGoogleError(c, http.StatusBadRequest, "Invalid request body")
 	}
 
-	// 清理 Schema
-	if cleanedBody, err := cleanGeminiRequest(injectedBody); err == nil {
+	// 清理 Schema（含工具声明切片与 thinkingLevel 线协议规范化）
+	if cleanedBody, err := cleanGeminiRequestWithContext(ctx, injectedBody); err == nil {
 		injectedBody = cleanedBody
 		logger.LegacyPrintf("service.antigravity_gateway", "[Antigravity] Cleaned request schema in forwarded request for account %s", account.Name)
 	} else {
 		logger.LegacyPrintf("service.antigravity_gateway", "[Antigravity] Failed to clean schema: %v", err)
+	}
+
+	// 处理 thinking 变体后缀/线协议值（例如 -xhigh 或 thinkingLevel="xhigh" -> JSON 整数 100）
+	if wiredBody, err := applyGeminiThinkingVariantWire(ctx, injectedBody, originalModel); err == nil {
+		injectedBody = wiredBody
 	}
 
 	// Antigravity v1internal rejects built-in + functionDeclarations mixes (#6464).
@@ -147,7 +152,7 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 	injectedBody = ensureGeminiFunctionCallThoughtSignatures(injectedBody)
 
 	// 包装请求
-	wrappedBody, err := s.wrapV1InternalRequest(projectID, mappedModel, injectedBody)
+	wrappedBody, err := s.wrapV1InternalRequestWithContext(ctx, projectID, mappedModel, injectedBody)
 	if err != nil {
 		return nil, s.writeGoogleError(c, http.StatusInternalServerError, "Failed to build upstream request")
 	}
@@ -207,7 +212,7 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 			if fallbackModel != "" && fallbackModel != mappedModel {
 				logger.LegacyPrintf("service.antigravity_gateway", "[Antigravity] Model not found (%s), retrying with fallback model %s (account: %s)", mappedModel, fallbackModel, account.Name)
 
-				fallbackWrapped, err := s.wrapV1InternalRequest(projectID, fallbackModel, injectedBody)
+				fallbackWrapped, err := s.wrapV1InternalRequestWithContext(ctx, projectID, fallbackModel, injectedBody)
 				if err == nil {
 					fallbackReq, err := antigravity.NewAPIRequest(ctx, upstreamAction, accessToken, fallbackWrapped)
 					if err == nil {
@@ -253,7 +258,7 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 			logger.LegacyPrintf("service.antigravity_gateway", "Antigravity Gemini account %d: detected signature-related 400, retrying with cleaned thought signatures", account.ID)
 
 			cleanedInjectedBody := CleanGeminiNativeThoughtSignatures(injectedBody)
-			retryWrappedBody, wrapErr := s.wrapV1InternalRequest(projectID, mappedModel, cleanedInjectedBody)
+			retryWrappedBody, wrapErr := s.wrapV1InternalRequestWithContext(ctx, projectID, mappedModel, cleanedInjectedBody)
 			if wrapErr == nil {
 				retryResult, retryErr := s.antigravityRetryLoop(antigravityRetryLoopParams{
 					ctx:             ctx,
@@ -413,6 +418,9 @@ handleSuccess:
 		// 客户端要求流式，直接透传
 		streamRes, err := s.handleGeminiStreamingResponse(c, resp, startTime)
 		if err != nil {
+			if IsAntigravityCompatCommittedNoContent(err) {
+				s.clearStickySession(context.WithoutCancel(ctx), forwardOpts.groupID, forwardOpts.sessionHash)
+			}
 			logger.LegacyPrintf("service.antigravity_gateway", "%s status=stream_error error=%v", prefix, err)
 			return nil, err
 		}
@@ -461,53 +469,85 @@ handleSuccess:
 	}, nil
 }
 
-// cleanGeminiRequest 清理 Gemini 请求体中的 Schema
+// cleanGeminiRequest 清理 Gemini 请求体中的 Schema，并在 ProtocolSpec 启用时拆分多函数工具声明。
 func cleanGeminiRequest(body []byte) ([]byte, error) {
-	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	return cleanGeminiRequestWithContext(context.Background(), body)
+}
+
+// cleanGeminiRequestWithContext 使用 OrderedGeminiEnvelope 保持顶层字段顺序确定性，
+// 清理工具参数与结构化输出 Schema，并按 ProtocolSpec 执行工具声明切片与 thinkingLevel 线协议规范化。
+func cleanGeminiRequestWithContext(ctx context.Context, body []byte) ([]byte, error) {
+	var env antigravity.OrderedGeminiEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
 		return nil, err
 	}
 
+	spec := antigravity.ResolveProtocolSpec(ctx)
 	modified := false
 
-	// 1. 清理 Tools
-	if tools, ok := payload["tools"].([]any); ok && len(tools) > 0 {
-		for _, t := range tools {
-			toolMap, ok := t.(map[string]any)
-			if !ok {
-				continue
-			}
-
-			// function_declarations (snake_case) or functionDeclarations (camelCase)
-			var funcs []any
-			if f, ok := toolMap["functionDeclarations"].([]any); ok {
-				funcs = f
-			} else if f, ok := toolMap["function_declarations"].([]any); ok {
-				funcs = f
-			}
-
-			if len(funcs) == 0 {
-				continue
-			}
-
-			for _, f := range funcs {
-				funcMap, ok := f.(map[string]any)
+	// 1. 清理 Tools（并在开启 SliceToolDeclarations 时拆分为单函数元素）
+	if trimmedTools := bytes.TrimSpace(env.Tools); len(trimmedTools) > 0 && !bytes.Equal(trimmedTools, []byte("null")) {
+		var tools []any
+		if err := json.Unmarshal(trimmedTools, &tools); err == nil && len(tools) > 0 {
+			toolsModified := false
+			for _, t := range tools {
+				toolMap, ok := t.(map[string]any)
 				if !ok {
 					continue
 				}
 
-				if params, ok := funcMap["parameters"].(map[string]any); ok {
-					antigravity.DeepCleanUndefined(params)
-					cleaned := antigravity.CleanJSONSchema(params)
-					funcMap["parameters"] = cleaned
-					modified = true
+				// function_declarations (snake_case) or functionDeclarations (camelCase)
+				var funcs []any
+				if f, ok := toolMap["functionDeclarations"].([]any); ok {
+					funcs = f
+				} else if f, ok := toolMap["function_declarations"].([]any); ok {
+					funcs = f
 				}
+
+				if len(funcs) == 0 {
+					continue
+				}
+
+				for _, f := range funcs {
+					funcMap, ok := f.(map[string]any)
+					if !ok {
+						continue
+					}
+
+					if params, ok := funcMap["parameters"].(map[string]any); ok {
+						antigravity.DeepCleanUndefined(params)
+						cleaned := antigravity.CleanJSONSchema(params)
+						funcMap["parameters"] = cleaned
+						toolsModified = true
+					}
+				}
+			}
+
+			if spec != nil && spec.ThinkingWire.SliceToolDeclarations {
+				if sliced, changed := antigravity.SliceRawFunctionDeclarations(tools); changed {
+					tools = sliced
+					toolsModified = true
+				}
+			}
+
+			if toolsModified {
+				encodedTools, err := json.Marshal(tools)
+				if err != nil {
+					return nil, err
+				}
+				env.Tools = encodedTools
+				modified = true
 			}
 		}
 	}
 
-	// 2. 结构化输出 Schema
-	if normalizeGeminiResponseSchema(payload) {
+	// 2. 结构化输出 Schema（同时支持 camelCase generationConfig 与 snake_case generation_config）
+	if normalizeGeminiResponseSchemaInEnvelope(&env) {
+		modified = true
+	}
+
+	// 3. thinkingLevel 线协议规范化（例如 "xhigh" -> JSON 整数 100）
+	if normalizeGeminiThinkingWireInEnvelope(ctx, &env) {
 		modified = true
 	}
 
@@ -515,7 +555,69 @@ func cleanGeminiRequest(body []byte) ([]byte, error) {
 		return body, nil
 	}
 
-	return json.Marshal(payload)
+	return json.Marshal(env)
+}
+
+func normalizeGeminiResponseSchemaInEnvelope(env *antigravity.OrderedGeminiEnvelope) bool {
+	if env == nil {
+		return false
+	}
+	changed := false
+	process := func(raw json.RawMessage) (json.RawMessage, bool) {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return raw, false
+		}
+		var config map[string]any
+		if err := json.Unmarshal(trimmed, &config); err != nil || config == nil {
+			return raw, false
+		}
+		if !normalizeGeminiResponseSchemaConfig(config) {
+			return raw, false
+		}
+		encoded, err := json.Marshal(config)
+		if err != nil {
+			return raw, false
+		}
+		return encoded, true
+	}
+
+	if updated, ok := process(env.GenerationConfig); ok {
+		env.GenerationConfig = updated
+		changed = true
+	}
+	if snakeRaw, exists := env.GetExtra("generation_config"); exists {
+		if updated, ok := process(snakeRaw); ok {
+			env.SetExtra("generation_config", updated)
+			changed = true
+		}
+	}
+	return changed
+}
+
+func normalizeGeminiResponseSchemaConfig(config map[string]any) bool {
+	if config == nil {
+		return false
+	}
+	changed := false
+	for _, schemaKey := range []string{"responseJsonSchema", "response_json_schema"} {
+		raw, exists := config[schemaKey]
+		if !exists {
+			continue
+		}
+		delete(config, schemaKey)
+		changed = true
+		_, hasSchema := config["responseSchema"]
+		_, hasSnakeSchema := config["response_schema"]
+		if hasSchema || hasSnakeSchema {
+			continue
+		}
+		if schema, ok := raw.(map[string]any); ok {
+			antigravity.DeepCleanUndefined(schema)
+			config["responseSchema"] = antigravity.CleanJSONSchema(schema)
+		}
+	}
+	return changed
 }
 
 // normalizeGeminiResponseSchema 将 generationConfig.responseJsonSchema 改写为 responseSchema。
@@ -528,22 +630,8 @@ func normalizeGeminiResponseSchema(payload map[string]any) bool {
 		if !ok {
 			continue
 		}
-		for _, schemaKey := range []string{"responseJsonSchema", "response_json_schema"} {
-			raw, exists := config[schemaKey]
-			if !exists {
-				continue
-			}
-			delete(config, schemaKey)
+		if normalizeGeminiResponseSchemaConfig(config) {
 			changed = true
-			_, hasSchema := config["responseSchema"]
-			_, hasSnakeSchema := config["response_schema"]
-			if hasSchema || hasSnakeSchema {
-				continue
-			}
-			if schema, ok := raw.(map[string]any); ok {
-				antigravity.DeepCleanUndefined(schema)
-				config["responseSchema"] = antigravity.CleanJSONSchema(schema)
-			}
 		}
 	}
 	return changed

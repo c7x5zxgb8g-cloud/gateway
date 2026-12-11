@@ -92,7 +92,7 @@ func (f *AntigravityQuotaFetcher) FetchQuota(ctx context.Context, account *Accou
 	tierRaw, tierNormalized, loadResp := f.fetchSubscriptionTier(ctx, client, accessToken)
 
 	// 转换为 UsageInfo
-	usageInfo := f.buildUsageInfo(modelsResp, tierRaw, tierNormalized, loadResp)
+	usageInfo := f.buildUsageInfoWithContext(ctx, modelsResp, tierRaw, tierNormalized, loadResp)
 
 	// The per-group 5-hour and weekly windows. Not on the critical path: without them the
 	// per-model figures above are shown as before.
@@ -145,6 +145,12 @@ func normalizeTier(raw string) string {
 
 // buildUsageInfo 将 API 响应转换为 UsageInfo。
 func (f *AntigravityQuotaFetcher) buildUsageInfo(modelsResp *antigravity.FetchAvailableModelsResponse, tierRaw, tierNormalized string, loadResp *antigravity.LoadCodeAssistResponse) *UsageInfo {
+	return f.buildUsageInfoWithContext(context.Background(), modelsResp, tierRaw, tierNormalized, loadResp)
+}
+
+// buildUsageInfoWithContext 将 API 响应转换为 UsageInfo，按当前 ProtocolSpec 解析主模型优先级，
+// 同时保留旧账号上游仍返回的历史模型（如 gemini-2.5-pro）额度解析能力。
+func (f *AntigravityQuotaFetcher) buildUsageInfoWithContext(ctx context.Context, modelsResp *antigravity.FetchAvailableModelsResponse, tierRaw, tierNormalized string, loadResp *antigravity.LoadCodeAssistResponse) *UsageInfo {
 	now := time.Now()
 	info := &UsageInfo{
 		UpdatedAt:               &now,
@@ -190,8 +196,9 @@ func (f *AntigravityQuotaFetcher) buildUsageInfo(modelsResp *antigravity.FetchAv
 		}
 	}
 
-	// 同时设置 FiveHour 用于兼容展示（取主要模型）
-	priorityModels := []string{"claude-sonnet-4-20250514", "claude-sonnet-4", "gemini-2.5-pro"}
+	// 同时设置 FiveHour 用于兼容展示（取主要模型，优先使用 ProtocolSpec 活跃非退役模型，
+	// 若上游为旧账号仅返回历史模型则兼容回退）
+	priorityModels := resolveAntigravityFiveHourPriorityModels(antigravity.ResolveProtocolSpec(ctx))
 	for _, modelName := range priorityModels {
 		if modelInfo, ok := modelsResp.Models[modelName]; ok && modelInfo.QuotaInfo != nil {
 			utilization := (1.0 - modelInfo.QuotaInfo.RemainingFraction) * 100
@@ -220,6 +227,38 @@ func (f *AntigravityQuotaFetcher) buildUsageInfo(modelsResp *antigravity.FetchAv
 	}
 
 	return info
+}
+
+// resolveAntigravityFiveHourPriorityModels 返回用于 FiveHour 兼容进度条展示的模型优先级列表：
+// 优先采用 ProtocolSpec 中的活跃模型（默认映射与兜底模型），同时保留旧账号可能返回的历史模型作为末位兜底。
+func resolveAntigravityFiveHourPriorityModels(spec *antigravity.ProtocolSpec) []string {
+	if spec == nil {
+		spec = antigravity.DefaultProtocolSpec()
+	}
+	candidates := []string{
+		"claude-sonnet-4-6",
+		"claude-sonnet-4-20250514",
+		"claude-sonnet-4",
+		spec.ResolveTargetModel("gemini-2.5-pro", false),
+		"gemini-3.1-pro-high",
+		"gemini-3-pro-high",
+		spec.Models.FallbackModel,
+		"gemini-2.5-pro",
+	}
+	seen := make(map[string]struct{}, len(candidates))
+	priority := make([]string, 0, len(candidates))
+	for _, model := range candidates {
+		trimmed := strings.TrimSpace(model)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		priority = append(priority, trimmed)
+	}
+	return priority
 }
 
 // buildAntigravityQuotaGroups turns a quota summary into display groups, each with its

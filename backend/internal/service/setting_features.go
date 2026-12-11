@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
@@ -664,7 +665,7 @@ func (s *SettingService) GetFallbackModel(ctx context.Context, platform string) 
 		defaultModel = "gemini-2.5-pro"
 	case PlatformAntigravity:
 		key = SettingKeyFallbackModelAntigravity
-		defaultModel = "gemini-2.5-pro"
+		defaultModel = antigravity.ResolveProtocolSpec(ctx).Models.FallbackModel
 	default:
 		return ""
 	}

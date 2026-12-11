@@ -213,7 +213,7 @@ func TestBuildTools_CustomTypeTools(t *testing.T) {
 					},
 				},
 			},
-			expectedLen: 1, // 返回一个GeminiToolDeclaration，包含2个function declarations
+			expectedLen: 2, // SliceToolDeclarations 默认开启，拆分为 2 个单函数 tool declaration
 			description: "混合标准和custom工具应该都能正确转换",
 		},
 		{
@@ -253,12 +253,14 @@ func TestBuildTools_CustomTypeTools(t *testing.T) {
 				t.Errorf("%s: got %d tool declarations, want %d", tt.description, len(result), tt.expectedLen)
 			}
 
-			// 验证function declarations存在
-			if len(result) > 0 && result[0].FunctionDeclarations != nil {
-				if len(result[0].FunctionDeclarations) != len(tt.tools) {
-					t.Errorf("%s: got %d function declarations, want %d",
-						tt.description, len(result[0].FunctionDeclarations), len(tt.tools))
-				}
+			// 验证function declarations总数存在
+			totalFuncs := 0
+			for _, decl := range result {
+				totalFuncs += len(decl.FunctionDeclarations)
+			}
+			if len(result) > 0 && totalFuncs != len(tt.tools) {
+				t.Errorf("%s: got %d function declarations, want %d",
+					tt.description, totalFuncs, len(tt.tools))
 			}
 		})
 	}
@@ -639,7 +641,7 @@ func TestGeminiToolConfig_DropsBuiltinsWhenClientFunctionsPresent(t *testing.T) 
 		req, raw := transform(t, []ClaudeTool{webSearchTool}, "claude-sonnet-4-6")
 
 		require.Equal(t, "web_search", req.RequestType)
-		require.Equal(t, "gemini-2.5-flash", req.Model)
+		require.Equal(t, "gemini-3-flash", req.Model)
 		require.Len(t, req.Request.Tools, 1)
 		require.NotNil(t, req.Request.Tools[0].GoogleSearch)
 		require.Nil(t, req.Request.ToolConfig.IncludeServerSideToolInvocations)

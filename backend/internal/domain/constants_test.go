@@ -25,6 +25,27 @@ func TestDefaultAntigravityModelMapping_ImageCompatibilityAliases(t *testing.T) 
 	}
 }
 
+func TestDefaultAntigravityModelMapping_RetiredGemini25Remapping(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]string{
+		"gemini-2.5-flash":          "gemini-3-flash",
+		"gemini-2.5-flash-lite":     "gemini-3-flash",
+		"gemini-2.5-flash-thinking": "gemini-3-flash",
+		"gemini-2.5-pro":            AntigravityGemini31ProAgentModel,
+	}
+
+	for from, want := range cases {
+		got, ok := DefaultAntigravityModelMapping[from]
+		if !ok {
+			t.Fatalf("expected mapping for %q to exist", from)
+		}
+		if got != want {
+			t.Fatalf("unexpected mapping for %q: got %q want %q", from, got, want)
+		}
+	}
+}
+
 func TestDefaultAntigravityModelMapping_ContainsNewClaudeModels(t *testing.T) {
 	t.Parallel()
 

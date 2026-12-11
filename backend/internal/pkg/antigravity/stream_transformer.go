@@ -51,6 +51,8 @@ type StreamingProcessor struct {
 	visibleContent bool
 	// streamFailed 表示已发出 error 事件，之后不再输出任何事件。
 	streamFailed bool
+	// err 记录流失败的结构化错误（如 ErrEmptyStopWithoutContent）。
+	err error
 }
 
 // NewStreamingProcessor 创建流式响应处理器
@@ -219,6 +221,17 @@ func (p *StreamingProcessor) MessageStartSent() bool {
 // HasContent reports whether any substantive text, thinking, or tool calls were emitted.
 func (p *StreamingProcessor) HasContent() bool {
 	return p.hasContent
+}
+
+// VisibleContent reports whether any visible text or tool_use block was emitted (thinking excluded).
+func (p *StreamingProcessor) VisibleContent() bool {
+	return p.visibleContent
+}
+
+// Err returns the terminal stream error if the stream failed (for example,
+// ErrEmptyStopWithoutContent or ErrMalformedFunctionCall).
+func (p *StreamingProcessor) Err() error {
+	return p.err
 }
 
 // emitMessageStart 发送 message_start 事件
@@ -542,11 +555,21 @@ func (p *StreamingProcessor) emitFinish(finishReason string) []byte {
 	if p.streamFailed {
 		return nil
 	}
-	// 模型产出无效且没有输出 text 或 tool_use：发可重试的 error 事件，Claude 客户端会重发请求。
-	// 思考块不算：开启思考时，无效调用之前几乎总有思考摘要。
-	if invalidOutputFinishReasons[finishReason] && !p.visibleContent {
+	// 模型产出无效或 STOP 结束，且没有输出 text/tool_use/grounding 且未被 prompt 拦截：
+	// 发可重试的 error 事件并记录 ErrEmptyStopWithoutContent，避免客户端把空响应误认为成功。
+	// 思考块不算可见内容：开启思考时，空 STOP 或无效调用之前几乎总有思考摘要。
+	hasGrounding := len(p.webSearchQueries) > 0 || len(p.groundingChunks) > 0
+	if (invalidOutputFinishReasons[finishReason] || finishReason == "STOP") && !p.visibleContent && !p.promptBlocked && !hasGrounding {
 		p.streamFailed = true
 		p.messageStopSent = true
+		switch {
+		case finishReason == "MALFORMED_FUNCTION_CALL":
+			p.err = fmt.Errorf("%w: %w", ErrMalformedFunctionCall, ErrEmptyStopWithoutContent)
+		case invalidOutputFinishReasons[finishReason]:
+			p.err = fmt.Errorf("%w: %w: %s", ErrInvalidOutputWithoutContent, ErrEmptyStopWithoutContent, finishReason)
+		default:
+			p.err = fmt.Errorf("%w: %s", ErrEmptyStopWithoutContent, finishReason)
+		}
 		return p.formatSSE("error", map[string]any{
 			"type": "error",
 			"error": map[string]any{

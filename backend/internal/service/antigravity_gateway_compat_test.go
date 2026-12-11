@@ -683,9 +683,14 @@ func TestAntigravityCompatChatMixedBuiltInToolsPreferClientFunctions(t *testing.
 	require.Len(t, upstream.requestBodies, 1)
 	requestBody := upstream.requestBodies[0]
 	require.False(t, gjson.GetBytes(requestBody, "request.toolConfig.includeServerSideToolInvocations").Exists())
-	require.Len(t, gjson.GetBytes(requestBody, "request.tools.0.functionDeclarations").Array(), 2)
+	tools := gjson.GetBytes(requestBody, "request.tools").Array()
+	require.Len(t, tools, 2)
+	require.Len(t, tools[0].Get("functionDeclarations").Array(), 1)
+	require.Equal(t, "read_file", tools[0].Get("functionDeclarations.0.name").String())
+	require.Len(t, tools[1].Get("functionDeclarations").Array(), 1)
+	require.Equal(t, "terminal", tools[1].Get("functionDeclarations.0.name").String())
 	// No built-in tool entries should remain once client functions are present.
-	for _, tool := range gjson.GetBytes(requestBody, "request.tools").Array() {
+	for _, tool := range tools {
 		require.False(t, tool.Get("googleSearch").Exists())
 		require.False(t, tool.Get("codeExecution").Exists())
 	}

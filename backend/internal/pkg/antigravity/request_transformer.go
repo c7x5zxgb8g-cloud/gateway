@@ -1,6 +1,7 @@
 package antigravity
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -56,8 +57,8 @@ func DefaultTransformOptions() TransformOptions {
 	}
 }
 
-// webSearchFallbackModel web_search 请求使用的降级模型
-const webSearchFallbackModel = "gemini-2.5-flash"
+// webSearchFallbackModel web_search 请求使用的默认降级模型（可通过 ProtocolSpec 覆盖）
+const webSearchFallbackModel = defaultProtocolWebSearchFallbackModel
 
 // MaxTokensBudgetPadding max_tokens 自动调整时在 budget_tokens 基础上增加的额度
 // Claude API 要求 max_tokens > thinking.budget_tokens，否则返回 400 错误
@@ -87,20 +88,40 @@ func TransformClaudeToGemini(claudeReq *ClaudeRequest, projectID, mappedModel st
 
 // TransformClaudeToGeminiWithOptions 将 Claude 请求转换为 v1internal Gemini 格式（可配置身份补丁等行为）
 func TransformClaudeToGeminiWithOptions(claudeReq *ClaudeRequest, projectID, mappedModel string, opts TransformOptions) ([]byte, error) {
+	return TransformClaudeToGeminiWithContext(context.Background(), claudeReq, projectID, mappedModel, opts)
+}
+
+// TransformClaudeToGeminiWithContext 将 Claude 请求转换为 v1internal Gemini 格式，按 ctx 解析热配置 ProtocolSpec。
+func TransformClaudeToGeminiWithContext(ctx context.Context, claudeReq *ClaudeRequest, projectID, mappedModel string, opts TransformOptions) ([]byte, error) {
+	spec := ResolveProtocolSpec(ctx)
+
 	// 用于存储 tool_use id -> name 映射
 	toolIDToName := make(map[string]string)
 
 	// 仅在「只有内置 web_search、没有客户端 function tools」时走 web_search 降级模型。
 	// Antigravity v1internal 不支持内置工具与 functionDeclarations 混用（即使设置
 	// includeServerSideToolInvocations 仍会 400，见 issue #6464），混用时会丢弃内置搜索，
-	// 因此不能再强制切到 gemini-2.5-flash，否则 Codex 等带 shell 工具的请求会整单失败。
+	// 因此不能再强制切到降级模型，否则 Codex 等带 shell 工具的请求会整单失败。
 	useWebSearchRequest := hasWebSearchTool(claudeReq.Tools) && !hasClientFunctionTools(claudeReq.Tools)
-	requestType := "agent"
-	targetModel := mappedModel
+	requestType := spec.ClientIdentity.DefaultRequestType
+	if requestType == "" {
+		requestType = defaultProtocolRequestType
+	}
+
+	var targetModel string
+	if strings.TrimSpace(mappedModel) != "" {
+		targetModel = spec.ResolveTargetModel(mappedModel, true)
+	} else {
+		targetModel = spec.ResolveTargetModel(claudeReq.Model, false)
+	}
 	if useWebSearchRequest {
 		requestType = "web_search"
-		if targetModel != webSearchFallbackModel {
-			targetModel = webSearchFallbackModel
+		wsFallback := strings.TrimSpace(spec.Models.WebSearchFallbackModel)
+		if wsFallback == "" {
+			wsFallback = defaultProtocolWebSearchFallbackModel
+		}
+		if targetModel != wsFallback {
+			targetModel = wsFallback
 		}
 	}
 
@@ -140,10 +161,10 @@ func TransformClaudeToGeminiWithOptions(claudeReq *ClaudeRequest, projectID, map
 		reqCopy.Model = targetModel
 		reqForConfig = &reqCopy
 	}
-	generationConfig := buildGenerationConfig(reqForConfig)
+	generationConfig := buildGenerationConfigWithSpec(reqForConfig, spec)
 
 	// 4. 构建 tools
-	tools := buildTools(claudeReq.Tools)
+	tools := buildToolsWithSpec(claudeReq.Tools, spec)
 
 	// 5. 构建内部请求
 	innerRequest := GeminiRequest{
@@ -182,9 +203,9 @@ func TransformClaudeToGeminiWithOptions(claudeReq *ClaudeRequest, projectID, map
 	v1Req := V1InternalRequest{
 		Project:     projectID,
 		RequestID:   "agent-" + uuid.New().String(),
+		Model:       targetModel,
 		UserAgent:   "antigravity", // 固定值，与官方客户端一致
 		RequestType: requestType,
-		Model:       targetModel,
 		Request:     innerRequest,
 	}
 
@@ -770,9 +791,18 @@ func isAntigravityOpusHighTierModel(model string) bool {
 		strings.HasPrefix(lower, "claude-opus-4-8")
 }
 
+func resolveThinkingWireLevel(spec *ProtocolSpec, logical string) ThinkingLevelValue {
+	if spec != nil {
+		if val, ok := spec.ResolveThinkingWire(logical); ok {
+			return val
+		}
+	}
+	return NewThinkingLevelString(strings.ToUpper(strings.TrimSpace(logical)))
+}
+
 // carbonThinkingConfig preserves the upstream default when no effort is specified.
 // https://aistudio.google.com/docs/whats-new-gemini-4-carbon
-func carbonThinkingConfig(req *ClaudeRequest, bareModel bool) *GeminiThinkingConfig {
+func carbonThinkingConfig(req *ClaudeRequest, bareModel bool, spec *ProtocolSpec) *GeminiThinkingConfig {
 	cfg := &GeminiThinkingConfig{}
 	if req.Thinking != nil {
 		cfg.IncludeThoughts = req.Thinking.Type == "enabled" || req.Thinking.Type == "adaptive"
@@ -780,36 +810,44 @@ func carbonThinkingConfig(req *ClaudeRequest, bareModel bool) *GeminiThinkingCon
 	if bareModel {
 		if req.OutputConfig != nil {
 			switch strings.ToLower(strings.TrimSpace(req.OutputConfig.Effort)) {
-			case "none", "minimal", "low":
-				cfg.ThinkingLevel = "low"
+			case "minimal":
+				cfg.ThinkingLevel = resolveThinkingWireLevel(spec, "minimal")
+			case "none", "low":
+				cfg.ThinkingLevel = resolveThinkingWireLevel(spec, "low")
 			case "medium":
-				cfg.ThinkingLevel = "medium"
-			case "high", "xhigh", "max":
-				cfg.ThinkingLevel = "high"
+				cfg.ThinkingLevel = resolveThinkingWireLevel(spec, "medium")
+			case "high":
+				cfg.ThinkingLevel = resolveThinkingWireLevel(spec, "high")
+			case "xhigh", "max":
+				cfg.ThinkingLevel = resolveThinkingWireLevel(spec, "xhigh")
 			}
 		}
 		if req.Thinking != nil {
 			if req.Thinking.Type == "disabled" {
-				cfg.ThinkingLevel = "low"
-			} else if cfg.ThinkingLevel == "" && req.Thinking.Type == "enabled" && req.Thinking.BudgetTokens > 0 {
+				cfg.ThinkingLevel = resolveThinkingWireLevel(spec, "low")
+			} else if cfg.ThinkingLevel.IsEmpty() && req.Thinking.Type == "enabled" && req.Thinking.BudgetTokens > 0 {
 				switch {
 				case req.Thinking.BudgetTokens <= 1024:
-					cfg.ThinkingLevel = "low"
+					cfg.ThinkingLevel = resolveThinkingWireLevel(spec, "low")
 				case req.Thinking.BudgetTokens <= 8192:
-					cfg.ThinkingLevel = "medium"
+					cfg.ThinkingLevel = resolveThinkingWireLevel(spec, "medium")
 				default:
-					cfg.ThinkingLevel = "high"
+					cfg.ThinkingLevel = resolveThinkingWireLevel(spec, "high")
 				}
 			}
 		}
 	}
-	if !cfg.IncludeThoughts && cfg.ThinkingLevel == "" {
+	if !cfg.IncludeThoughts && cfg.ThinkingLevel.IsEmpty() {
 		return nil
 	}
 	return cfg
 }
 
 func buildGenerationConfig(req *ClaudeRequest) *GeminiGenerationConfig {
+	return buildGenerationConfigWithSpec(req, ResolveProtocolSpec(context.Background()))
+}
+
+func buildGenerationConfigWithSpec(req *ClaudeRequest, spec *ProtocolSpec) *GeminiGenerationConfig {
 	maxLimit := maxOutputTokensLimit(req.Model)
 	config := &GeminiGenerationConfig{
 		MaxOutputTokens: defaultMaxOutputTokens, // 默认最大输出
@@ -830,7 +868,7 @@ func buildGenerationConfig(req *ClaudeRequest) *GeminiGenerationConfig {
 	carbonModel := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(req.Model)), "models/")
 	isCarbon := carbonModel == "gemini-4-carbon" || carbonModel == "gemini-4-carbon-low" || carbonModel == "gemini-4-carbon-medium" || carbonModel == "gemini-4-carbon-high"
 	if isCarbon {
-		config.ThinkingConfig = carbonThinkingConfig(req, carbonModel == "gemini-4-carbon")
+		config.ThinkingConfig = carbonThinkingConfig(req, carbonModel == "gemini-4-carbon", spec)
 	}
 
 	// Thinking 配置
@@ -927,8 +965,95 @@ func isCodeExecutionTool(tool ClaudeTool) bool {
 	return strings.TrimSpace(tool.Type) == "code_execution"
 }
 
+// SliceFunctionDeclarations splits tool entries containing multiple
+// functionDeclarations into single-function tool objects:
+// [{"functionDeclarations":[f1]},{"functionDeclarations":[f2]}].
+func SliceFunctionDeclarations(tools []GeminiTool) []GeminiTool {
+	if len(tools) == 0 {
+		return tools
+	}
+	sliced := make([]GeminiTool, 0, len(tools))
+	for _, tool := range tools {
+		if len(tool.FunctionDeclarations) <= 1 {
+			sliced = append(sliced, tool)
+			continue
+		}
+		for _, decl := range tool.FunctionDeclarations {
+			sliced = append(sliced, GeminiTool{
+				FunctionDeclarations: []GeminiFunctionDecl{decl},
+			})
+		}
+		if tool.GoogleSearch != nil || tool.CodeExecution != nil {
+			sliced = append(sliced, GeminiTool{
+				GoogleSearch:  tool.GoogleSearch,
+				CodeExecution: tool.CodeExecution,
+			})
+		}
+	}
+	return sliced
+}
+
+// SliceRawFunctionDeclarations splits raw JSON tool objects containing multiple
+// functionDeclarations/function_declarations entries into single-function items.
+// Returns the resulting slice and whether any slicing occurred.
+func SliceRawFunctionDeclarations(tools []any) ([]any, bool) {
+	if len(tools) == 0 {
+		return tools, false
+	}
+	changed := false
+	result := make([]any, 0, len(tools))
+	for _, item := range tools {
+		toolMap, ok := item.(map[string]any)
+		if !ok {
+			result = append(result, item)
+			continue
+		}
+		var (
+			key   string
+			funcs []any
+		)
+		if f, ok := toolMap["functionDeclarations"].([]any); ok {
+			key = "functionDeclarations"
+			funcs = f
+		} else if f, ok := toolMap["function_declarations"].([]any); ok {
+			key = "function_declarations"
+			funcs = f
+		}
+		if len(funcs) <= 1 {
+			result = append(result, item)
+			continue
+		}
+		changed = true
+		for _, fn := range funcs {
+			result = append(result, map[string]any{
+				key: []any{fn},
+			})
+		}
+		// Preserve any other sibling keys (e.g. googleSearch) if present.
+		if len(toolMap) > 1 {
+			rest := make(map[string]any, len(toolMap)-1)
+			for k, v := range toolMap {
+				if k != key {
+					rest[k] = v
+				}
+			}
+			if len(rest) > 0 {
+				result = append(result, rest)
+			}
+		}
+	}
+	if !changed {
+		return tools, false
+	}
+	return result, true
+}
+
 // buildTools 构建 tools
 func buildTools(tools []ClaudeTool) []GeminiToolDeclaration {
+	return buildToolsWithSpec(tools, ResolveProtocolSpec(context.Background()))
+}
+
+func buildToolsWithSpec(tools []ClaudeTool, spec *ProtocolSpec) []GeminiToolDeclaration {
 	if len(tools) == 0 {
 		return nil
 	}
@@ -1028,6 +1153,9 @@ func buildTools(tools []ClaudeTool) []GeminiToolDeclaration {
 	}
 	if len(declarations) == 0 {
 		return nil
+	}
+	if spec != nil && spec.ThinkingWire.SliceToolDeclarations {
+		declarations = SliceFunctionDeclarations(declarations)
 	}
 
 	return declarations

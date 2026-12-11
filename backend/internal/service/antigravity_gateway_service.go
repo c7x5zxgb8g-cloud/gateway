@@ -691,17 +691,26 @@ func extractContentFromSSEResponse(respBody []byte) (string, []TestConnectionIma
 }
 
 // injectIdentityPatchToGeminiRequest 为 Gemini 格式请求注入身份提示词
-// 如果请求中已包含 "You are Antigravity" 则不重复注入
+// 如果请求中已包含 "You are Antigravity" 则不重复注入。
+// 使用 OrderedGeminiEnvelope 保证顶层 JSON 字段顺序确定性，保护上游 TPU 前缀缓存。
 func injectIdentityPatchToGeminiRequest(body []byte) ([]byte, error) {
-	var request map[string]any
-	if err := json.Unmarshal(body, &request); err != nil {
+	var env antigravity.OrderedGeminiEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
 		return nil, fmt.Errorf("解析 Gemini 请求失败: %w", err)
+	}
+
+	var sysInst map[string]any
+	hasExistingSysInst := false
+	if trimmed := bytes.TrimSpace(env.SystemInstruction); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if err := json.Unmarshal(trimmed, &sysInst); err == nil && sysInst != nil {
+			hasExistingSysInst = true
+		}
 	}
 
 	identityFound := false
 	systemChanged := false
 	// 检查现有 systemInstruction 是否已包含身份提示词
-	if sysInst, ok := request["systemInstruction"].(map[string]any); ok {
+	if hasExistingSysInst {
 		if parts, ok := sysInst["parts"].([]any); ok {
 			for _, part := range parts {
 				if partMap, ok := part.(map[string]any); ok {
@@ -721,9 +730,13 @@ func injectIdentityPatchToGeminiRequest(body []byte) ([]byte, error) {
 	}
 	if identityFound {
 		if systemChanged {
-			return json.Marshal(request)
+			encodedSys, err := json.Marshal(sysInst)
+			if err != nil {
+				return nil, fmt.Errorf("序列化 systemInstruction 失败: %w", err)
+			}
+			env.SystemInstruction = encodedSys
 		}
-		return body, nil
+		return json.Marshal(env)
 	}
 
 	// 获取默认身份提示词
@@ -732,41 +745,80 @@ func injectIdentityPatchToGeminiRequest(body []byte) ([]byte, error) {
 	// 构建新的 systemInstruction
 	newPart := map[string]any{"text": identityPatch}
 
-	if existing, ok := request["systemInstruction"].(map[string]any); ok {
+	if hasExistingSysInst {
 		// 已有 systemInstruction，在开头插入身份提示词
-		if parts, ok := existing["parts"].([]any); ok {
-			existing["parts"] = append([]any{newPart}, parts...)
+		if parts, ok := sysInst["parts"].([]any); ok {
+			sysInst["parts"] = append([]any{newPart}, parts...)
 		} else {
-			existing["parts"] = []any{newPart}
+			sysInst["parts"] = []any{newPart}
 		}
 	} else {
 		// 没有 systemInstruction，创建新的
-		request["systemInstruction"] = map[string]any{
+		sysInst = map[string]any{
 			"parts": []any{newPart},
 		}
 	}
 
-	return json.Marshal(request)
+	encodedSys, err := json.Marshal(sysInst)
+	if err != nil {
+		return nil, fmt.Errorf("序列化 systemInstruction 失败: %w", err)
+	}
+	env.SystemInstruction = encodedSys
+
+	return json.Marshal(env)
 }
 
 // wrapV1InternalRequest 包装请求为 v1internal 格式
 func (s *AntigravityGatewayService) wrapV1InternalRequest(projectID, model string, originalBody []byte) ([]byte, error) {
-	var request any
-	if err := json.Unmarshal(originalBody, &request); err != nil {
+	return s.wrapV1InternalRequestWithContext(context.Background(), projectID, model, originalBody)
+}
+
+// wrapV1InternalRequestWithContext 使用确定性字段顺序的 OrderedV1InternalEnvelope 与
+// OrderedGeminiEnvelope 包装请求，并从 ProtocolSpec 读取默认 requestType。
+func (s *AntigravityGatewayService) wrapV1InternalRequestWithContext(ctx context.Context, projectID, model string, originalBody []byte) ([]byte, error) {
+	trimmedBody := bytes.TrimSpace(originalBody)
+	if len(trimmedBody) == 0 || !json.Valid(trimmedBody) {
+		var invalid any
+		err := json.Unmarshal(originalBody, &invalid)
 		return nil, fmt.Errorf("解析请求体失败: %w", err)
 	}
+
+	var normalizedReq json.RawMessage
+	if trimmedBody[0] == '{' {
+		var env antigravity.OrderedGeminiEnvelope
+		if err := json.Unmarshal(trimmedBody, &env); err != nil {
+			return nil, fmt.Errorf("解析请求体失败: %w", err)
+		}
+		orderedBytes, err := json.Marshal(env)
+		if err != nil {
+			return nil, fmt.Errorf("序列化请求体失败: %w", err)
+		}
+		normalizedReq = orderedBytes
+	} else {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, trimmedBody); err != nil {
+			return nil, fmt.Errorf("解析请求体失败: %w", err)
+		}
+		normalizedReq = compact.Bytes()
+	}
+
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
 		return nil, errAntigravityProjectIDRequired
 	}
 
-	wrapped := map[string]any{
-		"project":     projectID,
-		"requestId":   "agent-" + uuid.New().String(),
-		"userAgent":   "antigravity", // 固定值，与官方客户端一致
-		"requestType": "agent",
-		"model":       model,
-		"request":     request,
+	requestType := strings.TrimSpace(antigravity.ResolveProtocolSpec(ctx).ClientIdentity.DefaultRequestType)
+	if requestType == "" {
+		requestType = "agent"
+	}
+
+	wrapped := antigravity.OrderedV1InternalEnvelope{
+		Project:     projectID,
+		RequestID:   "agent-" + uuid.New().String(),
+		Model:       model,
+		UserAgent:   "antigravity", // 固定值，与官方客户端一致
+		RequestType: requestType,
+		Request:     normalizedReq,
 	}
 
 	return json.Marshal(wrapped)

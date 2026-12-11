@@ -138,6 +138,9 @@ func cleanJSONSchemaRecursive(value any) any {
 		delete(schemaMap, "prefixItems")
 	}
 
+	// 0.6 预先归约 JSON Schema 联合 type 数组（如 ["string", "null"] / ["null", "integer"]）
+	isEffectivelyNullable := normalizeTypeArray(schemaMap)
+
 	// 1. [CRITICAL] 深度递归处理子项
 	if props, ok := schemaMap["properties"].(map[string]any); ok {
 		for _, v := range props {
@@ -160,9 +163,13 @@ func cleanJSONSchemaRecursive(value any) any {
 			cleanJSONSchemaRecursive(items)
 		}
 	}
-	// 如果既无 properties 也无 items，遍历其他 map/slice 子项递归
+	// 如果既无 properties 也无 items，遍历其他 map/slice 子项递归；
+	// 跳过 anyOf/oneOf，避免 {"type":"null"} 分支在 union 展平前被过早改写为 string。
 	if !hasKey(schemaMap, "properties") && !hasKey(schemaMap, "items") {
-		for _, v := range schemaMap {
+		for k, v := range schemaMap {
+			if k == "anyOf" || k == "oneOf" {
+				continue
+			}
 			if _, isMap := v.(map[string]any); isMap {
 				cleanJSONSchemaRecursive(v)
 			} else if arr, isArr := v.([]any); isArr {
@@ -173,71 +180,9 @@ func cleanJSONSchemaRecursive(value any) any {
 		}
 	}
 
-	// 2. [FIX] 处理 anyOf/oneOf 联合类型: 合并属性而非直接删除
-	var unionArray []any
-	typeStr, _ := schemaMap["type"].(string)
-	if typeStr == "" || typeStr == "object" {
-		if anyOf, ok := schemaMap["anyOf"].([]any); ok {
-			unionArray = anyOf
-		} else if oneOf, ok := schemaMap["oneOf"].([]any); ok {
-			unionArray = oneOf
-		}
-	}
-
-	if len(unionArray) > 0 {
-		if bestBranch := extractBestSchemaFromUnion(unionArray); bestBranch != nil {
-			if bestMap, ok := bestBranch.(map[string]any); ok {
-				// 合并分支内容
-				for k, v := range bestMap {
-					if k == "properties" {
-						targetProps, _ := schemaMap["properties"].(map[string]any)
-						if targetProps == nil {
-							targetProps = make(map[string]any)
-							schemaMap["properties"] = targetProps
-						}
-						if sourceProps, ok := v.(map[string]any); ok {
-							for pk, pv := range sourceProps {
-								if _, exists := targetProps[pk]; !exists {
-									targetProps[pk] = deepCopy(pv)
-								}
-							}
-						}
-					} else if k == "required" {
-						targetReq, _ := schemaMap["required"].([]any)
-						if sourceReq, ok := v.([]any); ok {
-							for _, rv := range sourceReq {
-								// 简单的去重添加
-								exists := false
-								for _, tr := range targetReq {
-									if tr == rv {
-										exists = true
-										break
-									}
-								}
-								if !exists {
-									targetReq = append(targetReq, rv)
-								}
-							}
-							schemaMap["required"] = targetReq
-						}
-					} else if _, exists := schemaMap[k]; !exists {
-						schemaMap[k] = deepCopy(v)
-					}
-				}
-				// 清除已合并的 union 关键字
-				delete(schemaMap, "anyOf")
-				delete(schemaMap, "oneOf")
-				// 对合并进来的新属性和 items 进行深度递归清洗，确保合并进来的子结构（如 prefixItems）也能被处理
-				if props, ok := schemaMap["properties"].(map[string]any); ok {
-					for _, pv := range props {
-						cleanJSONSchemaRecursive(pv)
-					}
-				}
-				if items, ok := schemaMap["items"]; ok {
-					cleanJSONSchemaRecursive(items)
-				}
-			}
-		}
+	// 2. [FIX] 展平 anyOf/oneOf 联合类型（含标量可空/枚举/类型联合与对象分支合并）
+	if unionNullable := flattenUnionSchema(schemaMap); unionNullable {
+		isEffectivelyNullable = true
 	}
 
 	// 3. [SAFETY] 检查当前对象是否为 JSON Schema 节点
@@ -305,7 +250,6 @@ func cleanJSONSchemaRecursive(value any) any {
 		}
 
 		// 6. 处理 type 字段 (Lowercase + Nullable 提取)
-		isEffectivelyNullable := false
 		if typeVal, exists := schemaMap["type"]; exists {
 			var selectedType string
 			switch v := typeVal.(type) {
@@ -318,20 +262,24 @@ func cleanJSONSchemaRecursive(value any) any {
 					selectedType = lower
 				}
 			case []any:
-				// ["string", "null"]
-				for _, t := range v {
-					if ts, ok := t.(string); ok {
-						lower := strings.ToLower(ts)
-						if lower == "null" {
-							isEffectivelyNullable = true
-						} else if selectedType == "" {
-							selectedType = lower
-						}
-					}
+				selected, hasNull := reduceTypeList(v)
+				if hasNull {
+					isEffectivelyNullable = true
 				}
-				if selectedType == "" {
-					selectedType = "string"
+				selectedType = selected
+			case []string:
+				asAny := make([]any, len(v))
+				for i, s := range v {
+					asAny[i] = s
 				}
+				selected, hasNull := reduceTypeList(asAny)
+				if hasNull {
+					isEffectivelyNullable = true
+				}
+				selectedType = selected
+			}
+			if selectedType == "" {
+				selectedType = "string"
 			}
 			schemaMap["type"] = selectedType
 		} else {
@@ -569,12 +517,367 @@ func extractBestSchemaFromUnion(unionArray []any) any {
 	return bestOption
 }
 
+// normalizeTypeArray reduces JSON Schema type arrays such as ["T", "null"] or
+// ["null", "T"] to a single scalar type string, returning whether "null" was present.
+func normalizeTypeArray(schemaMap map[string]any) bool {
+	typeVal, exists := schemaMap["type"]
+	if !exists {
+		return false
+	}
+	var items []any
+	switch v := typeVal.(type) {
+	case []any:
+		items = v
+	case []string:
+		items = make([]any, len(v))
+		for i, s := range v {
+			items[i] = s
+		}
+	default:
+		return false
+	}
+	selected, hasNull := reduceTypeList(items)
+	if selected != "" {
+		schemaMap["type"] = selected
+	} else if hasNull {
+		schemaMap["type"] = "null"
+	}
+	return hasNull
+}
+
+// reduceTypeList collapses a JSON Schema type array into a single canonical type
+// string and reports whether "null" appeared in the array.
+func reduceTypeList(types []any) (string, bool) {
+	hasNull := false
+	nonNull := make([]string, 0, len(types))
+	seen := make(map[string]bool, len(types))
+	for _, item := range types {
+		ts, ok := item.(string)
+		if !ok {
+			continue
+		}
+		lower := strings.ToLower(strings.TrimSpace(ts))
+		if lower == "" {
+			continue
+		}
+		if lower == "null" {
+			hasNull = true
+			continue
+		}
+		if !seen[lower] {
+			seen[lower] = true
+			nonNull = append(nonNull, lower)
+		}
+	}
+	if len(nonNull) == 0 {
+		return "", hasNull
+	}
+	if len(nonNull) == 1 {
+		return nonNull[0], hasNull
+	}
+	if len(nonNull) == 2 && seen["integer"] && seen["number"] {
+		return "number", hasNull
+	}
+	return nonNull[0], hasNull
+}
+
+func isNullSchemaBranch(val any) bool {
+	m, ok := val.(map[string]any)
+	if !ok {
+		return false
+	}
+	switch t := m["type"].(type) {
+	case string:
+		if strings.EqualFold(strings.TrimSpace(t), "null") {
+			return true
+		}
+	case []any:
+		selected, hasNull := reduceTypeList(t)
+		if hasNull && selected == "" {
+			return true
+		}
+	case []string:
+		asAny := make([]any, len(t))
+		for i, s := range t {
+			asAny[i] = s
+		}
+		selected, hasNull := reduceTypeList(asAny)
+		if hasNull && selected == "" {
+			return true
+		}
+	}
+	if constVal, hasConst := m["const"]; hasConst && constVal == nil {
+		return true
+	}
+	if enumArr, ok := m["enum"].([]any); ok && len(enumArr) == 1 && enumArr[0] == nil {
+		return true
+	}
+	return false
+}
+
+func isScalarSchemaBranch(m map[string]any) bool {
+	if hasKey(m, "properties") || hasKey(m, "items") || hasKey(m, "prefixItems") {
+		return false
+	}
+	if hasKey(m, "anyOf") || hasKey(m, "oneOf") || hasKey(m, "allOf") {
+		return false
+	}
+	if t, ok := m["type"].(string); ok {
+		lower := strings.ToLower(strings.TrimSpace(t))
+		if lower == "object" || lower == "array" {
+			return false
+		}
+	}
+	return true
+}
+
+func scalarBranchType(m map[string]any) string {
+	if t, ok := m["type"].(string); ok {
+		return strings.ToLower(strings.TrimSpace(t))
+	}
+	if constVal, hasConst := m["const"]; hasConst && constVal != nil {
+		switch constVal.(type) {
+		case string:
+			return "string"
+		case int, int32, int64:
+			return "integer"
+		case float32, float64:
+			return "number"
+		case bool:
+			return "boolean"
+		default:
+			return "string"
+		}
+	}
+	if enumArr, ok := m["enum"].([]any); ok && len(enumArr) > 0 {
+		switch enumArr[0].(type) {
+		case int, int32, int64:
+			return "integer"
+		case float32, float64:
+			return "number"
+		case bool:
+			return "boolean"
+		default:
+			return "string"
+		}
+	}
+	return ""
+}
+
+// flattenUnionSchema flattens anyOf / oneOf schemas into Gemini-compatible
+// single-branch schemas, handling nullable scalar unions, scalar enum/const
+// unions, mixed scalar unions, and object/array branch selection.
+// Returns true if a null branch was present.
+func flattenUnionSchema(schemaMap map[string]any) bool {
+	var unionArray []any
+	if anyOf, ok := schemaMap["anyOf"].([]any); ok {
+		unionArray = anyOf
+	} else if oneOf, ok := schemaMap["oneOf"].([]any); ok {
+		unionArray = oneOf
+	}
+	if len(unionArray) == 0 {
+		return false
+	}
+
+	hasNull := false
+	nonNull := make([]any, 0, len(unionArray))
+	for _, rawBranch := range unionArray {
+		branchCopy := deepCopy(rawBranch)
+		if bm, ok := branchCopy.(map[string]any); ok {
+			if normalizeTypeArray(bm) {
+				hasNull = true
+			}
+		}
+		if isNullSchemaBranch(branchCopy) {
+			hasNull = true
+			continue
+		}
+		nonNull = append(nonNull, branchCopy)
+	}
+
+	delete(schemaMap, "anyOf")
+	delete(schemaMap, "oneOf")
+
+	if len(nonNull) == 0 {
+		if !hasKey(schemaMap, "type") {
+			schemaMap["type"] = "string"
+		}
+		return true
+	}
+
+	allScalar := true
+	for _, item := range nonNull {
+		bm, ok := item.(map[string]any)
+		if !ok || !isScalarSchemaBranch(bm) {
+			allScalar = false
+			break
+		}
+	}
+
+	if allScalar {
+		// 1. Single non-null scalar branch (e.g. anyOf: [{"type":"string"},{"type":"null"}])
+		if len(nonNull) == 1 {
+			if bm, ok := nonNull[0].(map[string]any); ok {
+				for k, v := range bm {
+					if _, exists := schemaMap[k]; !exists {
+						schemaMap[k] = deepCopy(v)
+					}
+				}
+			}
+			return hasNull
+		}
+
+		// 2. Pure enum/const scalar union (e.g. oneOf: [{"const":"a"},{"const":"b"}])
+		allEnumOrConst := true
+		var mergedEnum []any
+		seenEnum := make(map[string]bool)
+		scalarTypes := make(map[string]bool)
+		for _, item := range nonNull {
+			bm := item.(map[string]any)
+			if st := scalarBranchType(bm); st != "" {
+				scalarTypes[st] = true
+			}
+			if c, hasConst := bm["const"]; hasConst {
+				key := fmt.Sprintf("%T:%v", c, c)
+				if !seenEnum[key] {
+					seenEnum[key] = true
+					mergedEnum = append(mergedEnum, c)
+				}
+			} else if enums, hasEnum := bm["enum"].([]any); hasEnum && len(enums) > 0 {
+				for _, ev := range enums {
+					key := fmt.Sprintf("%T:%v", ev, ev)
+					if !seenEnum[key] {
+						seenEnum[key] = true
+						mergedEnum = append(mergedEnum, ev)
+					}
+				}
+			} else {
+				allEnumOrConst = false
+			}
+		}
+		if allEnumOrConst && len(mergedEnum) > 0 {
+			if _, hasEnum := schemaMap["enum"]; !hasEnum {
+				schemaMap["enum"] = mergedEnum
+			}
+			if _, hasType := schemaMap["type"]; !hasType {
+				if len(scalarTypes) == 1 {
+					for st := range scalarTypes {
+						schemaMap["type"] = st
+					}
+				} else {
+					schemaMap["type"] = "string"
+				}
+			}
+			return hasNull
+		}
+
+		// 3. Mixed scalar type union (e.g. integer|number -> number, string|integer -> string)
+		selectedType := ""
+		if len(scalarTypes) == 1 {
+			for st := range scalarTypes {
+				selectedType = st
+			}
+		} else if len(scalarTypes) == 2 && scalarTypes["integer"] && scalarTypes["number"] {
+			selectedType = "number"
+		} else if scalarTypes["string"] {
+			selectedType = "string"
+		} else if best, ok := extractBestSchemaFromUnion(nonNull).(map[string]any); ok {
+			selectedType = scalarBranchType(best)
+		}
+		if selectedType == "" {
+			selectedType = "string"
+		}
+		if _, hasType := schemaMap["type"]; !hasType {
+			schemaMap["type"] = selectedType
+		}
+		for _, item := range nonNull {
+			if bm, ok := item.(map[string]any); ok {
+				if desc, ok := bm["description"].(string); ok && desc != "" {
+					if _, hasDesc := schemaMap["description"]; !hasDesc {
+						schemaMap["description"] = desc
+					}
+				}
+			}
+		}
+		return hasNull
+	}
+
+	// Non-scalar union (objects / arrays / mixed): select highest-priority branch and merge.
+	if bestBranch := extractBestSchemaFromUnion(nonNull); bestBranch != nil {
+		if bestMap, ok := bestBranch.(map[string]any); ok {
+			for k, v := range bestMap {
+				if k == "properties" {
+					targetProps, _ := schemaMap["properties"].(map[string]any)
+					if targetProps == nil {
+						targetProps = make(map[string]any)
+						schemaMap["properties"] = targetProps
+					}
+					if sourceProps, ok := v.(map[string]any); ok {
+						for pk, pv := range sourceProps {
+							if _, exists := targetProps[pk]; !exists {
+								targetProps[pk] = deepCopy(pv)
+							}
+						}
+					}
+				} else if k == "required" {
+					targetReq, _ := schemaMap["required"].([]any)
+					if sourceReq, ok := v.([]any); ok {
+						for _, rv := range sourceReq {
+							exists := false
+							for _, tr := range targetReq {
+								if tr == rv {
+									exists = true
+									break
+								}
+							}
+							if !exists {
+								targetReq = append(targetReq, rv)
+							}
+						}
+						schemaMap["required"] = targetReq
+					}
+				} else if _, exists := schemaMap[k]; !exists {
+					schemaMap[k] = deepCopy(v)
+				}
+			}
+			// 递归清洗合并进来的子结构（如嵌套 anyOf/oneOf/prefixItems/properties/items）
+			if hasKey(schemaMap, "anyOf") || hasKey(schemaMap, "oneOf") {
+				if nestedNull := flattenUnionSchema(schemaMap); nestedNull {
+					hasNull = true
+				}
+			}
+			if props, ok := schemaMap["properties"].(map[string]any); ok {
+				for _, pv := range props {
+					cleanJSONSchemaRecursive(pv)
+				}
+			}
+			if items, ok := schemaMap["items"]; ok {
+				cleanJSONSchemaRecursive(items)
+			}
+		}
+	}
+
+	return hasNull
+}
+
 func scoreSchemaOption(val any) int {
 	m, ok := val.(map[string]any)
 	if !ok {
 		return 0
 	}
 	typeStr, _ := m["type"].(string)
+	if typeStr == "" {
+		if arr, ok := m["type"].([]any); ok {
+			typeStr, _ = reduceTypeList(arr)
+		} else if arr, ok := m["type"].([]string); ok {
+			asAny := make([]any, len(arr))
+			for i, s := range arr {
+				asAny[i] = s
+			}
+			typeStr, _ = reduceTypeList(asAny)
+		}
+	}
+	typeStr = strings.ToLower(strings.TrimSpace(typeStr))
 
 	if hasKey(m, "properties") || typeStr == "object" {
 		return 3

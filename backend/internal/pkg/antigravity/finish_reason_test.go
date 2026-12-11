@@ -89,6 +89,8 @@ func TestFinishReasonMapping(t *testing.T) {
 		{name: "UNEXPECTED_TOOL_CALL without content", chunk: empty("UNEXPECTED_TOOL_CALL"), wantError: true},
 		{name: "TOO_MANY_TOOL_CALLS without content", chunk: empty("TOO_MANY_TOOL_CALLS"), wantError: true},
 		{name: "MALFORMED_RESPONSE without content", chunk: empty("MALFORMED_RESPONSE"), wantError: true},
+		{name: "STOP without content", chunk: empty("STOP"), wantError: true},
+		{name: "STOP after thinking only", chunk: thoughtOnly("STOP"), wantError: true},
 		{name: "MALFORMED_FUNCTION_CALL after thinking only", chunk: thoughtOnly("MALFORMED_FUNCTION_CALL"), wantError: true},
 		{name: "UNEXPECTED_TOOL_CALL after thinking only", chunk: thoughtOnly("UNEXPECTED_TOOL_CALL"), wantError: true},
 		{name: "UNEXPECTED_TOOL_CALL after text", chunk: text("UNEXPECTED_TOOL_CALL"), wantStop: "end_turn"},
@@ -116,7 +118,7 @@ func TestFinishReasonMapping(t *testing.T) {
 		t.Run("non-stream/"+tt.name, func(t *testing.T) {
 			body, _, err := TransformGeminiToClaude([]byte(tt.chunk), "gemini-4-neon")
 			if tt.wantError {
-				require.True(t, errors.Is(err, ErrInvalidOutputWithoutContent) || errors.Is(err, ErrMalformedFunctionCall), "got %v", err)
+				require.True(t, errors.Is(err, ErrEmptyStopWithoutContent) || errors.Is(err, ErrInvalidOutputWithoutContent) || errors.Is(err, ErrMalformedFunctionCall), "got %v", err)
 				require.Nil(t, body)
 				return
 			}

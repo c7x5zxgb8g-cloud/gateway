@@ -18,8 +18,8 @@ func TestStreamingProcessorResponseShapesPreserveContent(t *testing.T) {
 		},
 		{
 			name:    "thinking",
-			parts:   `[{"thought":true,"text":"先整理研究问题。"}]`,
-			markers: []string{"thinking_delta", "先整理研究问题。"},
+			parts:   `[{"thought":true,"text":"先整理研究问题。"},{"text":"好的。"}]`,
+			markers: []string{"thinking_delta", "先整理研究问题。", "text_delta", "好的。"},
 		},
 		{
 			name:    "tool_call",

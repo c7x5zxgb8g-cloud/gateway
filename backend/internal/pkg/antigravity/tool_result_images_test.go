@@ -71,7 +71,7 @@ func TestToolResultTextAndOlderModelWireUnchanged(t *testing.T) {
 }
 
 func TestToolResultMediaPlacement(t *testing.T) {
-	for _, model := range []string{"gemini-3-flash", "gemini-4-argon", "gemini-2.5-flash", "claude-sonnet-4-6"} {
+	for _, model := range []string{"gemini-3-flash", "gemini-4-argon", "gemini-2.5-flash", "gemini-2.5-flash-image", "claude-sonnet-4-6"} {
 		t.Run(model, func(t *testing.T) {
 			req := &ClaudeRequest{Messages: []ClaudeMessage{
 				{Role: "assistant", Content: json.RawMessage(`[{"type":"tool_use","id":"call_1","name":"read","input":{}}]`)},
@@ -84,7 +84,9 @@ func TestToolResultMediaPlacement(t *testing.T) {
 			wire, err := TransformClaudeToGeminiWithOptions(req, "offline-project", model, TransformOptions{})
 			require.NoError(t, err)
 			parts := gjson.GetBytes(wire, "request.contents.1.parts").Array()
-			nested := model == "gemini-3-flash" || model == "gemini-4-argon"
+			// gemini-2.5-flash is retired and remapped to gemini-3-flash (multimodal);
+			// gemini-2.5-flash-image is exempt from retirement and remains non-multimodal.
+			nested := model == "gemini-3-flash" || model == "gemini-4-argon" || model == "gemini-2.5-flash"
 			var media []gjson.Result
 			if nested {
 				require.Len(t, parts, 1)
@@ -103,7 +105,7 @@ func TestToolResultMediaPlacement(t *testing.T) {
 }
 
 func TestParallelToolResultsKeepFunctionResponsesContiguousBeforeMedia(t *testing.T) {
-	for _, model := range []string{"claude-opus-5-5-medium", "claude-sonnet-4-6", "gemini-2.5-flash"} {
+	for _, model := range []string{"claude-opus-5-5-medium", "claude-sonnet-4-6", "gemini-2.5-flash-image"} {
 		t.Run(model, func(t *testing.T) {
 			raw := []byte(`{"model":"` + model + `","input":[
  {"type":"function_call","call_id":"call_img_1","name":"view_image","arguments":"{\"path\":\"a.png\"}"},

@@ -16,6 +16,9 @@ var ErrMalformedFunctionCall = errors.New("upstream returned MALFORMED_FUNCTION_
 // ErrInvalidOutputWithoutContent 表示上游以模型产出无效的结束原因结束，且没有 text 或 tool_use 内容，客户端应重试。
 var ErrInvalidOutputWithoutContent = errors.New("upstream finished with an invalid-output reason and no content")
 
+// ErrEmptyStopWithoutContent 表示上游以 STOP 或无效输出原因结束，但未产生任何可见内容（text 或 tool_use）且未被 prompt 拦截。
+var ErrEmptyStopWithoutContent = errors.New("upstream finished without visible content")
+
 // refusalFinishReasons 是内容被过滤的结束原因，对应 Claude 的 refusal。
 var refusalFinishReasons = map[string]bool{
 	"SAFETY":             true,
@@ -101,12 +104,14 @@ func TransformGeminiToClaudeWithOptions(geminiResp []byte, originalModel string,
 	processor := NewNonStreamingProcessor()
 	processor.dropTextSignatures = opts.DropTextSignatures
 	claudeResp := processor.Process(&v1Resp.Response, v1Resp.ResponseID, originalModel)
-	if len(v1Resp.Response.Candidates) > 0 && !hasVisibleContent(claudeResp.Content) {
+	if len(v1Resp.Response.Candidates) > 0 && !hasVisibleContent(claudeResp.Content) && !v1Resp.Response.promptBlocked() {
 		switch finishReason := v1Resp.Response.Candidates[0].FinishReason; {
 		case finishReason == "MALFORMED_FUNCTION_CALL":
-			return nil, nil, ErrMalformedFunctionCall
+			return nil, nil, fmt.Errorf("%w: %w", ErrMalformedFunctionCall, ErrEmptyStopWithoutContent)
 		case invalidOutputFinishReasons[finishReason]:
-			return nil, nil, fmt.Errorf("%w: %s", ErrInvalidOutputWithoutContent, finishReason)
+			return nil, nil, fmt.Errorf("%w: %w: %s", ErrInvalidOutputWithoutContent, ErrEmptyStopWithoutContent, finishReason)
+		case finishReason == "STOP":
+			return nil, nil, fmt.Errorf("%w: %s", ErrEmptyStopWithoutContent, finishReason)
 		}
 	}
 	if opts.ThinkingSignaturePrefix != "" {

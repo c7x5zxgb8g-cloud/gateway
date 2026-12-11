@@ -95,7 +95,7 @@ func TestGetUserAgentEnvironmentOverride(t *testing.T) {
 		want    string
 	}{
 		{version: " 3.4.5 ", want: "3.4.5"},
-		{version: "invalid", want: "2.23.0"},
+		{version: "invalid", want: "2.34.0"},
 	} {
 		t.Run(tc.version, func(t *testing.T) {
 			binary, err := os.Executable()
@@ -796,10 +796,10 @@ func TestConstants_值正确(t *testing.T) {
 	if RedirectURI != "http://localhost:8085/callback" {
 		t.Errorf("RedirectURI 不匹配: got %s", RedirectURI)
 	}
-	if DefaultUserAgentVersion != "2.23.0" {
+	if DefaultUserAgentVersion != "2.34.0" {
 		t.Errorf("default Hub version must match the verified upstream release: got %s", DefaultUserAgentVersion)
 	}
-	if GetUserAgent() != "antigravity/hub/2.23.0 windows/amd64" {
+	if GetUserAgent() != "antigravity/hub/2.34.0 windows/amd64" {
 		t.Errorf("UserAgent 不匹配: got %s", GetUserAgent())
 	}
 	if SessionTTL != 30*time.Minute {

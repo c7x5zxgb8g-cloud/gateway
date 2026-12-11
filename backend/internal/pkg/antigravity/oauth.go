@@ -34,7 +34,7 @@ const (
 	AntigravityUserAgentVersionEnv = "ANTIGRAVITY_USER_AGENT_VERSION"
 
 	// DefaultUserAgentVersion 是未通过环境变量或后台设置覆盖时使用的默认版本号。
-	DefaultUserAgentVersion = "2.23.0"
+	DefaultUserAgentVersion = defaultProtocolHubVersion
 
 	// 固定的 redirect_uri（用户需手动复制 code）
 	RedirectURI = "http://localhost:8085/callback"
@@ -53,8 +53,8 @@ const (
 	URLAvailabilityTTL = 5 * time.Minute
 
 	// Antigravity API 端点
-	antigravityProdBaseURL  = "https://cloudcode-pa.googleapis.com"
-	antigravityDailyBaseURL = "https://daily-cloudcode-pa.googleapis.com"
+	antigravityProdBaseURL  = defaultProtocolProdURL
+	antigravityDailyBaseURL = defaultProtocolDailyURL
 )
 
 var userAgentVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
@@ -94,6 +94,9 @@ func NormalizeUserAgentVersion(version string) string {
 
 // GetDefaultUserAgentVersion 返回配置文件/环境变量层面的默认版本号。
 func GetDefaultUserAgentVersion() string {
+	if envVersion := NormalizeUserAgentVersion(os.Getenv(AntigravityUserAgentVersionEnv)); envVersion != "" {
+		return envVersion
+	}
 	return defaultUserAgentVersion
 }
 
@@ -105,7 +108,11 @@ func SetUserAgentVersionResolver(resolver UserAgentVersionResolver) {
 }
 
 // GetUserAgentVersionForContext 返回当前请求应使用的 Antigravity 版本号。
+// 优先级：ANTIGRAVITY_USER_AGENT_VERSION 环境变量 > 运行时版本号解析器 > ProtocolSpec > 默认版本。
 func GetUserAgentVersionForContext(ctx context.Context) string {
+	if envVersion := NormalizeUserAgentVersion(os.Getenv(AntigravityUserAgentVersionEnv)); envVersion != "" {
+		return envVersion
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -117,20 +124,35 @@ func GetUserAgentVersionForContext(ctx context.Context) string {
 			return version
 		}
 	}
+	if hasProtocolSpecResolver() {
+		if version := NormalizeUserAgentVersion(ResolveProtocolSpec(ctx).ClientIdentity.HubVersion); version != "" {
+			return version
+		}
+	}
 	return defaultUserAgentVersion
 }
 
 // BuildUserAgent 使用指定版本号构造 User-Agent；版本为空或非法时回退默认值。
 func BuildUserAgent(version string) string {
-	if normalized := NormalizeUserAgentVersion(version); normalized != "" {
-		return fmt.Sprintf("antigravity/hub/%s windows/amd64", normalized)
+	spec := ResolveProtocolSpec(context.Background())
+	normalized := NormalizeUserAgentVersion(version)
+	if normalized == "" {
+		if envVersion := NormalizeUserAgentVersion(os.Getenv(AntigravityUserAgentVersionEnv)); envVersion != "" {
+			normalized = envVersion
+		} else if hasProtocolSpecResolver() {
+			normalized = NormalizeUserAgentVersion(spec.ClientIdentity.HubVersion)
+		}
+		if normalized == "" {
+			normalized = defaultUserAgentVersion
+		}
 	}
-	return fmt.Sprintf("antigravity/hub/%s windows/amd64", defaultUserAgentVersion)
+	return spec.ResolveUserAgent(normalized)
 }
 
 // GetUserAgentForContext 返回当前请求应使用的 User-Agent。
 func GetUserAgentForContext(ctx context.Context) string {
-	return BuildUserAgent(GetUserAgentVersionForContext(ctx))
+	spec := ResolveProtocolSpec(ctx)
+	return spec.ResolveUserAgent(GetUserAgentVersionForContext(ctx))
 }
 
 // GetUserAgent 返回当前配置的 User-Agent。
@@ -154,15 +176,34 @@ var BaseURLs = []string{
 // BaseURL 默认 URL（保持向后兼容）
 var BaseURL = BaseURLs[0]
 
-// ForwardBaseURLs 返回 API 转发用的 URL 顺序（daily 优先）
-func ForwardBaseURLs() []string {
+func baseURLsOverriddenForTest() bool {
+	if len(BaseURLs) != 2 {
+		return true
+	}
+	return BaseURLs[0] != antigravityProdBaseURL || BaseURLs[1] != antigravityDailyBaseURL
+}
+
+// BaseURLsForContext 返回按 ProtocolSpec 解析的上游端点列表。
+// 若测试已覆盖包级 BaseURLs，则优先返回覆盖值以保持测试隔离。
+func BaseURLsForContext(ctx context.Context, mode string) []string {
+	if baseURLsOverriddenForTest() {
+		return append([]string(nil), BaseURLs...)
+	}
+	return ResolveProtocolSpec(ctx).ResolveBaseURLs(mode)
+}
+
+// ForwardBaseURLsForContext 返回 API 转发用的 URL 顺序（daily 优先，支持 ProtocolSpec 热配置）。
+func ForwardBaseURLsForContext(ctx context.Context) []string {
+	if !baseURLsOverriddenForTest() {
+		return ResolveProtocolSpec(ctx).ResolveBaseURLs(ProtocolEndpointModeDaily)
+	}
 	if len(BaseURLs) == 0 {
 		return nil
 	}
 	urls := append([]string(nil), BaseURLs...)
 	dailyIndex := -1
-	for i, url := range urls {
-		if url == antigravityDailyBaseURL {
+	for i, u := range urls {
+		if u == antigravityDailyBaseURL {
 			dailyIndex = i
 			break
 		}
@@ -172,13 +213,18 @@ func ForwardBaseURLs() []string {
 	}
 	reordered := make([]string, 0, len(urls))
 	reordered = append(reordered, urls[dailyIndex])
-	for i, url := range urls {
+	for i, u := range urls {
 		if i == dailyIndex {
 			continue
 		}
-		reordered = append(reordered, url)
+		reordered = append(reordered, u)
 	}
 	return reordered
+}
+
+// ForwardBaseURLs 返回 API 转发用的 URL 顺序（daily 优先）
+func ForwardBaseURLs() []string {
+	return ForwardBaseURLsForContext(context.Background())
 }
 
 // URLAvailability 管理 URL 可用性状态（带 TTL 自动恢复和动态优先级）

@@ -97,6 +97,17 @@ const antigravityUserAgentVersionCacheTTL = 60 * time.Second
 const antigravityUserAgentVersionErrorTTL = 5 * time.Second
 const antigravityUserAgentVersionDBTimeout = 5 * time.Second
 
+// cachedAntigravityProtocolSpec 缓存 Antigravity 协议热配置（进程内缓存，60s TTL）
+type cachedAntigravityProtocolSpec struct {
+	spec      *antigravity.ProtocolSpec
+	expiresAt int64 // unix nano
+}
+
+const antigravityProtocolSpecCacheTTL = 60 * time.Second
+const antigravityProtocolSpecErrorTTL = 5 * time.Second
+const antigravityProtocolSpecDBTimeout = 5 * time.Second
+const antigravityProtocolSpecSFKey = "antigravity_protocol_spec"
+
 // DefaultOpenAICodexUserAgent 是 OpenAI Codex 默认 User-Agent，用于规避浏览器 UA 的质询。
 // 默认采用 codex_cli_rs 身份，避免历史 codex-tui 出口触发 sub2api 的身份风控指纹。
 const DefaultOpenAICodexUserAgent = codexCLIUserAgent
@@ -285,6 +296,73 @@ func (s *SettingService) GetAntigravityUserAgentVersion(ctx context.Context) str
 		return version
 	}
 	return fallback
+}
+
+// GetAntigravityProtocolSpec 返回 Antigravity 上游协议热配置。
+// 后台设置优先；为空、缺失或解析失败时回退到内置 DefaultProtocolSpec（解析失败记录警告日志）。
+// 使用进程内 60s TTL 缓存 + singleflight，返回深拷贝，避免调用方修改缓存内部状态。
+func (s *SettingService) GetAntigravityProtocolSpec(ctx context.Context) *antigravity.ProtocolSpec {
+	if s == nil || s.settingRepo == nil {
+		return antigravity.DefaultProtocolSpec()
+	}
+	if cached, ok := s.antigravityProtocolSpecCache.Load().(*cachedAntigravityProtocolSpec); ok && cached != nil && cached.spec != nil {
+		if time.Now().UnixNano() < cached.expiresAt {
+			return antigravity.NormalizeProtocolSpec(cached.spec)
+		}
+	}
+
+	result, _, _ := s.antigravityProtocolSpecSF.Do(antigravityProtocolSpecSFKey, func() (any, error) {
+		if cached, ok := s.antigravityProtocolSpecCache.Load().(*cachedAntigravityProtocolSpec); ok && cached != nil && cached.spec != nil {
+			if time.Now().UnixNano() < cached.expiresAt {
+				return cached.spec, nil
+			}
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), antigravityProtocolSpecDBTimeout)
+		defer cancel()
+		raw, err := s.settingRepo.GetValue(dbCtx, SettingKeyAntigravityProtocolSpec)
+		if err != nil && !errors.Is(err, ErrSettingNotFound) {
+			slog.Warn("failed to get antigravity protocol spec setting", "error", err)
+			fallback := antigravity.DefaultProtocolSpec()
+			s.antigravityProtocolSpecCache.Store(&cachedAntigravityProtocolSpec{
+				spec:      fallback,
+				expiresAt: time.Now().Add(antigravityProtocolSpecErrorTTL).UnixNano(),
+			})
+			return fallback, nil
+		}
+		var spec *antigravity.ProtocolSpec
+		if strings.TrimSpace(raw) == "" {
+			spec = antigravity.DefaultProtocolSpec()
+		} else {
+			parsed, parseErr := antigravity.ParseProtocolSpecJSON([]byte(raw))
+			if parseErr != nil {
+				slog.Warn("failed to parse antigravity protocol spec setting; falling back to default", "error", parseErr)
+				spec = antigravity.DefaultProtocolSpec()
+			} else {
+				spec = antigravity.NormalizeProtocolSpec(parsed)
+			}
+		}
+		s.antigravityProtocolSpecCache.Store(&cachedAntigravityProtocolSpec{
+			spec:      spec,
+			expiresAt: time.Now().Add(antigravityProtocolSpecCacheTTL).UnixNano(),
+		})
+		return spec, nil
+	})
+	if spec, ok := result.(*antigravity.ProtocolSpec); ok && spec != nil {
+		return antigravity.NormalizeProtocolSpec(spec)
+	}
+	return antigravity.DefaultProtocolSpec()
+}
+
+// invalidateAntigravityProtocolSpecCache 丢弃 Antigravity 协议热配置缓存，下次读取回源。
+func (s *SettingService) invalidateAntigravityProtocolSpecCache() {
+	if s == nil {
+		return
+	}
+	s.antigravityProtocolSpecSF.Forget(antigravityProtocolSpecSFKey)
+	s.antigravityProtocolSpecCache.Store((*cachedAntigravityProtocolSpec)(nil))
 }
 
 // GetOpenAICodexUserAgent 返回 OpenAI Codex 上游请求使用的 User-Agent。

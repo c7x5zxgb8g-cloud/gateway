@@ -134,16 +134,16 @@ func TestAntigravityGatewayService_GetMappedModel(t *testing.T) {
 			expected: "claude-sonnet-4-5",
 		},
 		{
-			name:           "默认映射透传 - gemini-2.5-flash",
+			name:           "默认映射退役重定向 - gemini-2.5-flash → gemini-3-flash",
 			requestedModel: "gemini-2.5-flash",
 			accountMapping: nil,
-			expected:       "gemini-2.5-flash",
+			expected:       "gemini-3-flash",
 		},
 		{
-			name:           "默认映射透传 - gemini-2.5-pro",
+			name:           "默认映射退役重定向 - gemini-2.5-pro → gemini-pro-agent",
 			requestedModel: "gemini-2.5-pro",
 			accountMapping: nil,
-			expected:       "gemini-2.5-pro",
+			expected:       "gemini-pro-agent",
 		},
 		{
 			name:           "默认映射透传 - gemini-3-flash",

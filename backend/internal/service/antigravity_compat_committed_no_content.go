@@ -12,14 +12,21 @@ import (
 // retries; the handler releases the session's sticky account so that retry is
 // scheduled afresh instead of returning to the account that just failed.
 type antigravityCompatCommittedNoContentError struct {
-	msg string
+	msg   string
+	cause error
 }
 
 func newAntigravityCompatCommittedNoContentError(msg string) error {
 	return &antigravityCompatCommittedNoContentError{msg: msg}
 }
 
+func newAntigravityCompatCommittedNoContentErrorWithCause(msg string, cause error) error {
+	return &antigravityCompatCommittedNoContentError{msg: msg, cause: cause}
+}
+
 func (e *antigravityCompatCommittedNoContentError) Error() string { return e.msg }
+
+func (e *antigravityCompatCommittedNoContentError) Unwrap() error { return e.cause }
 
 // IsAntigravityCompatCommittedNoContent reports whether err is a compat stream
 // that committed its response and then produced no content.

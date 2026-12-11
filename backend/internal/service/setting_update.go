@@ -93,6 +93,7 @@ func (s *SettingService) refreshCachedSettingsAfterWrite(ctx context.Context, se
 	stored, err := s.GetAllSettings(ctx)
 	if err != nil {
 		slog.Warn("refresh cached settings after partial update failed", "error", err)
+		s.invalidateAntigravityProtocolSpecCache()
 		return
 	}
 	s.refreshCachedSettings(stored)
@@ -486,6 +487,20 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyRewriteMessageCacheControl] = strconv.FormatBool(settings.RewriteMessageCacheControl)
 	updates[SettingKeyEnableClientDatelineNormalization] = strconv.FormatBool(settings.EnableClientDatelineNormalization)
 	updates[SettingKeyAntigravityUserAgentVersion] = antigravity.NormalizeUserAgentVersion(settings.AntigravityUserAgentVersion)
+	rawAntigravityProtocolSpec := strings.TrimSpace(settings.AntigravityProtocolSpec)
+	if rawAntigravityProtocolSpec == "null" {
+		rawAntigravityProtocolSpec = ""
+	}
+	if rawAntigravityProtocolSpec != "" {
+		spec, err := antigravity.ParseProtocolSpecJSON([]byte(rawAntigravityProtocolSpec))
+		if err != nil {
+			return nil, infraerrors.BadRequest("INVALID_ANTIGRAVITY_PROTOCOL_SPEC", fmt.Sprintf("invalid %s: %v", SettingKeyAntigravityProtocolSpec, err))
+		}
+		if err := antigravity.ValidateProtocolSpec(spec); err != nil {
+			return nil, infraerrors.BadRequest("INVALID_ANTIGRAVITY_PROTOCOL_SPEC", fmt.Sprintf("invalid %s: %v", SettingKeyAntigravityProtocolSpec, err))
+		}
+	}
+	updates[SettingKeyAntigravityProtocolSpec] = rawAntigravityProtocolSpec
 	updates[SettingKeyOpenAICodexUserAgent] = strings.TrimSpace(settings.OpenAICodexUserAgent)
 	updates[SettingKeyOpenAICodexClientVersion] = NormalizeCodexClientVersion(settings.OpenAICodexClientVersion)
 	updates[SettingKeyOpenAICodexVersionAutoSyncEnabled] = strconv.FormatBool(settings.OpenAICodexVersionAutoSyncEnabled)
@@ -738,6 +753,7 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 		version:   antigravityUserAgentVersion,
 		expiresAt: time.Now().Add(antigravityUserAgentVersionCacheTTL).UnixNano(),
 	})
+	s.invalidateAntigravityProtocolSpecCache()
 	s.openAICodexUASF.Forget("openai_codex_user_agent")
 	codexUA := strings.TrimSpace(settings.OpenAICodexUserAgent)
 	if codexUA == "" {
