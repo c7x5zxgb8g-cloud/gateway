@@ -564,6 +564,116 @@ func (_u *AccountUpdate) SetNillableQuotaDimension(v *account.QuotaDimension) *A
 	return _u
 }
 
+// SetLifecycleState sets the "lifecycle_state" field.
+func (_u *AccountUpdate) SetLifecycleState(v string) *AccountUpdate {
+	_u.mutation.SetLifecycleState(v)
+	return _u
+}
+
+// SetNillableLifecycleState sets the "lifecycle_state" field if the given value is not nil.
+func (_u *AccountUpdate) SetNillableLifecycleState(v *string) *AccountUpdate {
+	if v != nil {
+		_u.SetLifecycleState(*v)
+	}
+	return _u
+}
+
+// SetHealthScore sets the "health_score" field.
+func (_u *AccountUpdate) SetHealthScore(v int) *AccountUpdate {
+	_u.mutation.ResetHealthScore()
+	_u.mutation.SetHealthScore(v)
+	return _u
+}
+
+// SetNillableHealthScore sets the "health_score" field if the given value is not nil.
+func (_u *AccountUpdate) SetNillableHealthScore(v *int) *AccountUpdate {
+	if v != nil {
+		_u.SetHealthScore(*v)
+	}
+	return _u
+}
+
+// AddHealthScore adds value to the "health_score" field.
+func (_u *AccountUpdate) AddHealthScore(v int) *AccountUpdate {
+	_u.mutation.AddHealthScore(v)
+	return _u
+}
+
+// SetConsecutiveFailures sets the "consecutive_failures" field.
+func (_u *AccountUpdate) SetConsecutiveFailures(v int) *AccountUpdate {
+	_u.mutation.ResetConsecutiveFailures()
+	_u.mutation.SetConsecutiveFailures(v)
+	return _u
+}
+
+// SetNillableConsecutiveFailures sets the "consecutive_failures" field if the given value is not nil.
+func (_u *AccountUpdate) SetNillableConsecutiveFailures(v *int) *AccountUpdate {
+	if v != nil {
+		_u.SetConsecutiveFailures(*v)
+	}
+	return _u
+}
+
+// AddConsecutiveFailures adds value to the "consecutive_failures" field.
+func (_u *AccountUpdate) AddConsecutiveFailures(v int) *AccountUpdate {
+	_u.mutation.AddConsecutiveFailures(v)
+	return _u
+}
+
+// SetStateChangedAt sets the "state_changed_at" field.
+func (_u *AccountUpdate) SetStateChangedAt(v time.Time) *AccountUpdate {
+	_u.mutation.SetStateChangedAt(v)
+	return _u
+}
+
+// SetNillableStateChangedAt sets the "state_changed_at" field if the given value is not nil.
+func (_u *AccountUpdate) SetNillableStateChangedAt(v *time.Time) *AccountUpdate {
+	if v != nil {
+		_u.SetStateChangedAt(*v)
+	}
+	return _u
+}
+
+// SetWarmupUntil sets the "warmup_until" field.
+func (_u *AccountUpdate) SetWarmupUntil(v time.Time) *AccountUpdate {
+	_u.mutation.SetWarmupUntil(v)
+	return _u
+}
+
+// SetNillableWarmupUntil sets the "warmup_until" field if the given value is not nil.
+func (_u *AccountUpdate) SetNillableWarmupUntil(v *time.Time) *AccountUpdate {
+	if v != nil {
+		_u.SetWarmupUntil(*v)
+	}
+	return _u
+}
+
+// ClearWarmupUntil clears the value of the "warmup_until" field.
+func (_u *AccountUpdate) ClearWarmupUntil() *AccountUpdate {
+	_u.mutation.ClearWarmupUntil()
+	return _u
+}
+
+// SetQuarantineReason sets the "quarantine_reason" field.
+func (_u *AccountUpdate) SetQuarantineReason(v string) *AccountUpdate {
+	_u.mutation.SetQuarantineReason(v)
+	return _u
+}
+
+// SetNillableQuarantineReason sets the "quarantine_reason" field if the given value is not nil.
+func (_u *AccountUpdate) SetNillableQuarantineReason(v *string) *AccountUpdate {
+	if v != nil {
+		_u.SetQuarantineReason(*v)
+	}
+	return _u
+}
+
+// ClearQuarantineReason clears the value of the "quarantine_reason" field.
+func (_u *AccountUpdate) ClearQuarantineReason() *AccountUpdate {
+	_u.mutation.ClearQuarantineReason()
+	return _u
+}
+
 // AddGroupIDs adds the "groups" edge to the Group entity by IDs.
 func (_u *AccountUpdate) AddGroupIDs(ids ...int64) *AccountUpdate {
 	_u.mutation.AddGroupIDs(ids...)
@@ -787,6 +897,11 @@ func (_u *AccountUpdate) check() error {
 			return &ValidationError{Name: "quota_dimension", err: fmt.Errorf(`ent: validator failed for field "Account.quota_dimension": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.LifecycleState(); ok {
+		if err := account.LifecycleStateValidator(v); err != nil {
+			return &ValidationError{Name: "lifecycle_state", err: fmt.Errorf(`ent: validator failed for field "Account.lifecycle_state": %w`, err)}
+		}
+	}
 	return nil
 }
 
@@ -945,6 +1060,36 @@ func (_u *AccountUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.QuotaDimension(); ok {
 		_spec.SetField(account.FieldQuotaDimension, field.TypeEnum, value)
+	}
+	if value, ok := _u.mutation.LifecycleState(); ok {
+		_spec.SetField(account.FieldLifecycleState, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.HealthScore(); ok {
+		_spec.SetField(account.FieldHealthScore, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedHealthScore(); ok {
+		_spec.AddField(account.FieldHealthScore, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.ConsecutiveFailures(); ok {
+		_spec.SetField(account.FieldConsecutiveFailures, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedConsecutiveFailures(); ok {
+		_spec.AddField(account.FieldConsecutiveFailures, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.StateChangedAt(); ok {
+		_spec.SetField(account.FieldStateChangedAt, field.TypeTime, value)
+	}
+	if value, ok := _u.mutation.WarmupUntil(); ok {
+		_spec.SetField(account.FieldWarmupUntil, field.TypeTime, value)
+	}
+	if _u.mutation.WarmupUntilCleared() {
+		_spec.ClearField(account.FieldWarmupUntil, field.TypeTime)
+	}
+	if value, ok := _u.mutation.QuarantineReason(); ok {
+		_spec.SetField(account.FieldQuarantineReason, field.TypeString, value)
+	}
+	if _u.mutation.QuarantineReasonCleared() {
+		_spec.ClearField(account.FieldQuarantineReason, field.TypeString)
 	}
 	if _u.mutation.GroupsCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -1704,6 +1849,116 @@ func (_u *AccountUpdateOne) SetNillableQuotaDimension(v *account.QuotaDimension)
 	return _u
 }
 
+// SetLifecycleState sets the "lifecycle_state" field.
+func (_u *AccountUpdateOne) SetLifecycleState(v string) *AccountUpdateOne {
+	_u.mutation.SetLifecycleState(v)
+	return _u
+}
+
+// SetNillableLifecycleState sets the "lifecycle_state" field if the given value is not nil.
+func (_u *AccountUpdateOne) SetNillableLifecycleState(v *string) *AccountUpdateOne {
+	if v != nil {
+		_u.SetLifecycleState(*v)
+	}
+	return _u
+}
+
+// SetHealthScore sets the "health_score" field.
+func (_u *AccountUpdateOne) SetHealthScore(v int) *AccountUpdateOne {
+	_u.mutation.ResetHealthScore()
+	_u.mutation.SetHealthScore(v)
+	return _u
+}
+
+// SetNillableHealthScore sets the "health_score" field if the given value is not nil.
+func (_u *AccountUpdateOne) SetNillableHealthScore(v *int) *AccountUpdateOne {
+	if v != nil {
+		_u.SetHealthScore(*v)
+	}
+	return _u
+}
+
+// AddHealthScore adds value to the "health_score" field.
+func (_u *AccountUpdateOne) AddHealthScore(v int) *AccountUpdateOne {
+	_u.mutation.AddHealthScore(v)
+	return _u
+}
+
+// SetConsecutiveFailures sets the "consecutive_failures" field.
+func (_u *AccountUpdateOne) SetConsecutiveFailures(v int) *AccountUpdateOne {
+	_u.mutation.ResetConsecutiveFailures()
+	_u.mutation.SetConsecutiveFailures(v)
+	return _u
+}
+
+// SetNillableConsecutiveFailures sets the "consecutive_failures" field if the given value is not nil.
+func (_u *AccountUpdateOne) SetNillableConsecutiveFailures(v *int) *AccountUpdateOne {
+	if v != nil {
+		_u.SetConsecutiveFailures(*v)
+	}
+	return _u
+}
+
+// AddConsecutiveFailures adds value to the "consecutive_failures" field.
+func (_u *AccountUpdateOne) AddConsecutiveFailures(v int) *AccountUpdateOne {
+	_u.mutation.AddConsecutiveFailures(v)
+	return _u
+}
+
+// SetStateChangedAt sets the "state_changed_at" field.
+func (_u *AccountUpdateOne) SetStateChangedAt(v time.Time) *AccountUpdateOne {
+	_u.mutation.SetStateChangedAt(v)
+	return _u
+}
+
+// SetNillableStateChangedAt sets the "state_changed_at" field if the given value is not nil.
+func (_u *AccountUpdateOne) SetNillableStateChangedAt(v *time.Time) *AccountUpdateOne {
+	if v != nil {
+		_u.SetStateChangedAt(*v)
+	}
+	return _u
+}
+
+// SetWarmupUntil sets the "warmup_until" field.
+func (_u *AccountUpdateOne) SetWarmupUntil(v time.Time) *AccountUpdateOne {
+	_u.mutation.SetWarmupUntil(v)
+	return _u
+}
+
+// SetNillableWarmupUntil sets the "warmup_until" field if the given value is not nil.
+func (_u *AccountUpdateOne) SetNillableWarmupUntil(v *time.Time) *AccountUpdateOne {
+	if v != nil {
+		_u.SetWarmupUntil(*v)
+	}
+	return _u
+}
+
+// ClearWarmupUntil clears the value of the "warmup_until" field.
+func (_u *AccountUpdateOne) ClearWarmupUntil() *AccountUpdateOne {
+	_u.mutation.ClearWarmupUntil()
+	return _u
+}
+
+// SetQuarantineReason sets the "quarantine_reason" field.
+func (_u *AccountUpdateOne) SetQuarantineReason(v string) *AccountUpdateOne {
+	_u.mutation.SetQuarantineReason(v)
+	return _u
+}
+
+// SetNillableQuarantineReason sets the "quarantine_reason" field if the given value is not nil.
+func (_u *AccountUpdateOne) SetNillableQuarantineReason(v *string) *AccountUpdateOne {
+	if v != nil {
+		_u.SetQuarantineReason(*v)
+	}
+	return _u
+}
+
+// ClearQuarantineReason clears the value of the "quarantine_reason" field.
+func (_u *AccountUpdateOne) ClearQuarantineReason() *AccountUpdateOne {
+	_u.mutation.ClearQuarantineReason()
+	return _u
+}
+
 // AddGroupIDs adds the "groups" edge to the Group entity by IDs.
 func (_u *AccountUpdateOne) AddGroupIDs(ids ...int64) *AccountUpdateOne {
 	_u.mutation.AddGroupIDs(ids...)
@@ -1940,6 +2195,11 @@ func (_u *AccountUpdateOne) check() error {
 			return &ValidationError{Name: "quota_dimension", err: fmt.Errorf(`ent: validator failed for field "Account.quota_dimension": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.LifecycleState(); ok {
+		if err := account.LifecycleStateValidator(v); err != nil {
+			return &ValidationError{Name: "lifecycle_state", err: fmt.Errorf(`ent: validator failed for field "Account.lifecycle_state": %w`, err)}
+		}
+	}
 	return nil
 }
 
@@ -2115,6 +2375,36 @@ func (_u *AccountUpdateOne) sqlSave(ctx context.Context) (_node *Account, err er
 	}
 	if value, ok := _u.mutation.QuotaDimension(); ok {
 		_spec.SetField(account.FieldQuotaDimension, field.TypeEnum, value)
+	}
+	if value, ok := _u.mutation.LifecycleState(); ok {
+		_spec.SetField(account.FieldLifecycleState, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.HealthScore(); ok {
+		_spec.SetField(account.FieldHealthScore, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedHealthScore(); ok {
+		_spec.AddField(account.FieldHealthScore, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.ConsecutiveFailures(); ok {
+		_spec.SetField(account.FieldConsecutiveFailures, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedConsecutiveFailures(); ok {
+		_spec.AddField(account.FieldConsecutiveFailures, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.StateChangedAt(); ok {
+		_spec.SetField(account.FieldStateChangedAt, field.TypeTime, value)
+	}
+	if value, ok := _u.mutation.WarmupUntil(); ok {
+		_spec.SetField(account.FieldWarmupUntil, field.TypeTime, value)
+	}
+	if _u.mutation.WarmupUntilCleared() {
+		_spec.ClearField(account.FieldWarmupUntil, field.TypeTime)
+	}
+	if value, ok := _u.mutation.QuarantineReason(); ok {
+		_spec.SetField(account.FieldQuarantineReason, field.TypeString, value)
+	}
+	if _u.mutation.QuarantineReasonCleared() {
+		_spec.ClearField(account.FieldQuarantineReason, field.TypeString)
 	}
 	if _u.mutation.GroupsCleared() {
 		edge := &sqlgraph.EdgeSpec{

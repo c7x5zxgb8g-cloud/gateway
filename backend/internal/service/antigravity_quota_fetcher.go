@@ -51,9 +51,24 @@ func NewAntigravityQuotaFetcher(
 	}
 }
 
+func isAntigravityQuotaFetchBlockedByLifecycle(account *Account) bool {
+	if account == nil {
+		return false
+	}
+	switch account.EffectiveLifecycleState() {
+	case AccountLifecycleQuarantined, AccountLifecycleDead:
+		return true
+	default:
+		return false
+	}
+}
+
 // CanFetch 检查是否可以获取此账户的额度
 func (f *AntigravityQuotaFetcher) CanFetch(account *Account) bool {
-	if account.Platform != PlatformAntigravity {
+	if account == nil || account.Platform != PlatformAntigravity {
+		return false
+	}
+	if isAntigravityQuotaFetchBlockedByLifecycle(account) {
 		return false
 	}
 	accessToken := account.GetCredential("access_token")
@@ -62,6 +77,14 @@ func (f *AntigravityQuotaFetcher) CanFetch(account *Account) bool {
 
 // FetchQuota 获取 Antigravity 账户额度信息
 func (f *AntigravityQuotaFetcher) FetchQuota(ctx context.Context, account *Account, proxyURL string) (*QuotaResult, error) {
+	if isAntigravityQuotaFetchBlockedByLifecycle(account) {
+		now := time.Now()
+		return &QuotaResult{
+			UsageInfo: &UsageInfo{
+				UpdatedAt: &now,
+			},
+		}, nil
+	}
 	accessToken := account.GetCredential("access_token")
 	projectID := account.GetCredential("project_id")
 

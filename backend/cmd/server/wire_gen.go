@@ -170,7 +170,8 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	antigravityOAuthService := service.NewAntigravityOAuthService(proxyRepository, httpUpstream, tlsFingerprintProfileService, antigravityPrivacyService, configConfig)
 	antigravityTokenProvider := service.ProvideAntigravityTokenProvider(accountRepository, geminiTokenCache, antigravityOAuthService, oAuthRefreshAPI, tempUnschedCache)
 	internal500CounterCache := repository.NewInternal500CounterCache(redisClient)
-	antigravityGatewayService := service.ProvideAntigravityGatewayService(accountRepository, gatewayCache, schedulerSnapshotService, antigravityTokenProvider, rateLimitService, httpUpstream, settingService, internal500CounterCache, tlsFingerprintProfileService)
+	compiledHeaderFilter := service.ProvideResponseHeaderFilter(configConfig)
+	antigravityGatewayService := service.ProvideAntigravityGatewayService(accountRepository, gatewayCache, schedulerSnapshotService, antigravityTokenProvider, rateLimitService, httpUpstream, settingService, internal500CounterCache, tlsFingerprintProfileService, compiledHeaderFilter)
 	geminiMessagesCompatService := service.ProvideGeminiMessagesCompatService(accountRepository, groupRepository, gatewayCache, schedulerSnapshotService, geminiTokenProvider, rateLimitService, httpUpstream, antigravityGatewayService, configConfig, tlsFingerprintProfileService)
 	opsSystemLogSink := service.ProvideOpsSystemLogSink(opsRepository)
 	authCacheInvalidationOutboxRepository := repository.NewAuthCacheInvalidationOutboxRepository(db)
@@ -345,6 +346,12 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	stepUpAuthMiddleware := middleware.NewStepUpAuthMiddleware(totpService, userService, settingService)
 	engine := server.ProvideRouter(configConfig, handlers, jwtAuthMiddleware, optionalJWTAuthMiddleware, adminAuthMiddleware, apiKeyAuthMiddleware, auditLogMiddleware, stepUpAuthMiddleware, apiKeyService, subscriptionService, opsService, settingService, compositeRouteResolver, redisClient)
 	httpServer := server.ProvideHTTPServer(configConfig, engine)
+	accountLifecycleRepository := repository.ProvideAccountLifecycleRepository(accountRepository)
+	asnBanWindowStore := repository.NewASNBanWindowStore(redisClient)
+	asnProxyQuarantineRepo := repository.ProvideASNProxyQuarantineRepo(proxyRepository)
+	asnAccountQuarantineRepo := repository.ProvideASNAccountQuarantineRepo(accountLifecycleRepository)
+	proxyASNCircuitBreaker := service.ProvideProxyASNCircuitBreaker(asnBanWindowStore, asnProxyQuarantineRepo, asnAccountQuarantineRepo, upstreamClientEvictor)
+	accountFSMService := service.ProvideAccountFSMService(accountRepository, accountLifecycleRepository, proxyRepository, proxyASNCircuitBreaker, upstreamClientEvictor)
 	opsMetricsCollector := service.ProvideOpsMetricsCollector(opsRepository, settingRepository, accountRepository, concurrencyService, db, redisClient, configConfig)
 	opsAggregationService := service.ProvideOpsAggregationService(opsRepository, settingRepository, db, redisClient, configConfig)
 	opsAlertEvaluatorService := service.ProvideOpsAlertEvaluatorService(opsService, opsRepository, emailService, redisClient, configConfig, proxyRepository)
@@ -369,6 +376,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		Server:        httpServer,
 		PromptAudit:   promptService,
 		PluginManager: pluginManager,
+		AccountFSM:    accountFSMService,
 		Cleanup:       v,
 	}
 	return application, nil
@@ -380,6 +388,7 @@ type Application struct {
 	Server        *http.Server
 	PromptAudit   *securityaudit.PromptService
 	PluginManager *service.PluginManager
+	AccountFSM    *service.AccountFSMService
 	Cleanup       func()
 }
 

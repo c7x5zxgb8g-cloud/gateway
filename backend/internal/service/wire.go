@@ -13,6 +13,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/google/wire"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
@@ -924,6 +925,9 @@ var ProviderSet = wire.NewSet(
 	ProvideCNProviderBalanceService,
 	ProvideCNProviderBalanceCheckService,
 	ProvideClaudeTokenProvider,
+	ProvideResponseHeaderFilter,
+	ProvideProxyASNCircuitBreaker,
+	ProvideAccountFSMService,
 	ProvideAntigravityGatewayService,
 	ProvideRateLimitService,
 	ProvideAccountUsageService,
@@ -1109,8 +1113,40 @@ func ProvideClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeT
 	return s
 }
 
-// ProvideAntigravityGatewayService wires TLSFingerprintProfileService into AntigravityGatewayService
-// while keeping NewAntigravityGatewayService compatible with existing unit tests.
+// ProvideResponseHeaderFilter compiles the configured response header filter once for Wire DI.
+func ProvideResponseHeaderFilter(cfg *config.Config) *responseheaders.CompiledHeaderFilter {
+	return compileResponseHeaderFilter(cfg)
+}
+
+// ProvideProxyASNCircuitBreaker constructs the ASN/subnet blast-radius circuit breaker
+// with upstream HTTP client eviction wired.
+func ProvideProxyASNCircuitBreaker(
+	store ASNBanWindowStore,
+	proxyRepo ASNProxyQuarantineRepo,
+	accountRepo ASNAccountQuarantineRepo,
+	evictor UpstreamClientEvictor,
+) *ProxyASNCircuitBreaker {
+	return NewProxyASNCircuitBreaker(
+		store,
+		proxyRepo,
+		accountRepo,
+		WithASNBreakerEvictor(evictor),
+	)
+}
+
+// ProvideAccountFSMService constructs the clean-room 6-state account lifecycle FSM service.
+func ProvideAccountFSMService(
+	accountRepo AccountRepository,
+	lifecycleRepo AccountLifecycleRepository,
+	proxyRepo ProxyRepository,
+	asnBreaker *ProxyASNCircuitBreaker,
+	evictor UpstreamClientEvictor,
+) *AccountFSMService {
+	return NewAccountFSMService(accountRepo, lifecycleRepo, proxyRepo, asnBreaker, evictor)
+}
+
+// ProvideAntigravityGatewayService wires TLSFingerprintProfileService and responseHeaderFilter
+// into AntigravityGatewayService while keeping NewAntigravityGatewayService compatible with existing unit tests.
 func ProvideAntigravityGatewayService(
 	accountRepo AccountRepository,
 	cache GatewayCache,
@@ -1121,6 +1157,7 @@ func ProvideAntigravityGatewayService(
 	settingService *SettingService,
 	internal500Cache Internal500CounterCache,
 	tlsFPProfileService *TLSFingerprintProfileService,
+	responseHeaderFilter *responseheaders.CompiledHeaderFilter,
 ) *AntigravityGatewayService {
 	svc := NewAntigravityGatewayService(
 		accountRepo,
@@ -1133,6 +1170,7 @@ func ProvideAntigravityGatewayService(
 		internal500Cache,
 	)
 	svc.SetTLSFingerprintProfileService(tlsFPProfileService)
+	svc.SetResponseHeaderFilter(responseHeaderFilter)
 	return svc
 }
 

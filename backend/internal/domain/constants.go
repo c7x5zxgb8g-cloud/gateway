@@ -10,6 +10,16 @@ const (
 	StatusExpired  = "expired"
 )
 
+// Account lifecycle state constants (6-state FSM)
+const (
+	LifecycleWarmup      = "warmup"
+	LifecycleActive      = "active"
+	LifecycleCooldown    = "cooldown"
+	LifecycleSuspect     = "suspect"
+	LifecycleQuarantined = "quarantined"
+	LifecycleDead        = "dead"
+)
+
 // Role constants
 const (
 	RoleAdmin = "admin"

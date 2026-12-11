@@ -94,8 +94,8 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 			s.handleUpstreamError(ctx, prefix, account, resp.StatusCode, resp.Header, respBody, originalModel, 0, "", false)
 		}
 
-		// 透传上游错误
-		c.Header("Content-Type", resp.Header.Get("Content-Type"))
+		// 过滤上游响应头并注入网关 Trace ID
+		s.writeAntigravityResponseHeaders(c, resp.Header, true)
 		c.Status(resp.StatusCode)
 		_, _ = c.Writer.Write(respBody)
 
@@ -110,7 +110,8 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 	var clientDisconnect bool
 
 	if claudeReq.Stream {
-		// 流式响应：透传
+		// 流式响应：过滤上游响应头并透传 SSE
+		s.writeAntigravityResponseHeaders(c, resp.Header, false)
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
 		c.Header("Connection", "keep-alive")
@@ -132,7 +133,7 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 		upstreamResponseModelObserverFromContext(c).ObserveAnthropic(respBody)
 		usage = s.extractClaudeUsage(respBody)
 
-		c.Header("Content-Type", resp.Header.Get("Content-Type"))
+		s.writeAntigravityResponseHeaders(c, resp.Header, true)
 		c.Status(http.StatusOK)
 		_, _ = c.Writer.Write(respBody)
 	}

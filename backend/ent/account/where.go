@@ -195,6 +195,36 @@ func ParentAccountID(v int64) predicate.Account {
 	return predicate.Account(sql.FieldEQ(FieldParentAccountID, v))
 }
 
+// LifecycleState applies equality check predicate on the "lifecycle_state" field. It's identical to LifecycleStateEQ.
+func LifecycleState(v string) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldLifecycleState, v))
+}
+
+// HealthScore applies equality check predicate on the "health_score" field. It's identical to HealthScoreEQ.
+func HealthScore(v int) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldHealthScore, v))
+}
+
+// ConsecutiveFailures applies equality check predicate on the "consecutive_failures" field. It's identical to ConsecutiveFailuresEQ.
+func ConsecutiveFailures(v int) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldConsecutiveFailures, v))
+}
+
+// StateChangedAt applies equality check predicate on the "state_changed_at" field. It's identical to StateChangedAtEQ.
+func StateChangedAt(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldStateChangedAt, v))
+}
+
+// WarmupUntil applies equality check predicate on the "warmup_until" field. It's identical to WarmupUntilEQ.
+func WarmupUntil(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldWarmupUntil, v))
+}
+
+// QuarantineReason applies equality check predicate on the "quarantine_reason" field. It's identical to QuarantineReasonEQ.
+func QuarantineReason(v string) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldQuarantineReason, v))
+}
+
 // CreatedAtEQ applies the EQ predicate on the "created_at" field.
 func CreatedAtEQ(v time.Time) predicate.Account {
 	return predicate.Account(sql.FieldEQ(FieldCreatedAt, v))
@@ -1603,6 +1633,316 @@ func QuotaDimensionIn(vs ...QuotaDimension) predicate.Account {
 // QuotaDimensionNotIn applies the NotIn predicate on the "quota_dimension" field.
 func QuotaDimensionNotIn(vs ...QuotaDimension) predicate.Account {
 	return predicate.Account(sql.FieldNotIn(FieldQuotaDimension, vs...))
+}
+
+// LifecycleStateEQ applies the EQ predicate on the "lifecycle_state" field.
+func LifecycleStateEQ(v string) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldLifecycleState, v))
+}
+
+// LifecycleStateNEQ applies the NEQ predicate on the "lifecycle_state" field.
+func LifecycleStateNEQ(v string) predicate.Account {
+	return predicate.Account(sql.FieldNEQ(FieldLifecycleState, v))
+}
+
+// LifecycleStateIn applies the In predicate on the "lifecycle_state" field.
+func LifecycleStateIn(vs ...string) predicate.Account {
+	return predicate.Account(sql.FieldIn(FieldLifecycleState, vs...))
+}
+
+// LifecycleStateNotIn applies the NotIn predicate on the "lifecycle_state" field.
+func LifecycleStateNotIn(vs ...string) predicate.Account {
+	return predicate.Account(sql.FieldNotIn(FieldLifecycleState, vs...))
+}
+
+// LifecycleStateGT applies the GT predicate on the "lifecycle_state" field.
+func LifecycleStateGT(v string) predicate.Account {
+	return predicate.Account(sql.FieldGT(FieldLifecycleState, v))
+}
+
+// LifecycleStateGTE applies the GTE predicate on the "lifecycle_state" field.
+func LifecycleStateGTE(v string) predicate.Account {
+	return predicate.Account(sql.FieldGTE(FieldLifecycleState, v))
+}
+
+// LifecycleStateLT applies the LT predicate on the "lifecycle_state" field.
+func LifecycleStateLT(v string) predicate.Account {
+	return predicate.Account(sql.FieldLT(FieldLifecycleState, v))
+}
+
+// LifecycleStateLTE applies the LTE predicate on the "lifecycle_state" field.
+func LifecycleStateLTE(v string) predicate.Account {
+	return predicate.Account(sql.FieldLTE(FieldLifecycleState, v))
+}
+
+// LifecycleStateContains applies the Contains predicate on the "lifecycle_state" field.
+func LifecycleStateContains(v string) predicate.Account {
+	return predicate.Account(sql.FieldContains(FieldLifecycleState, v))
+}
+
+// LifecycleStateHasPrefix applies the HasPrefix predicate on the "lifecycle_state" field.
+func LifecycleStateHasPrefix(v string) predicate.Account {
+	return predicate.Account(sql.FieldHasPrefix(FieldLifecycleState, v))
+}
+
+// LifecycleStateHasSuffix applies the HasSuffix predicate on the "lifecycle_state" field.
+func LifecycleStateHasSuffix(v string) predicate.Account {
+	return predicate.Account(sql.FieldHasSuffix(FieldLifecycleState, v))
+}
+
+// LifecycleStateEqualFold applies the EqualFold predicate on the "lifecycle_state" field.
+func LifecycleStateEqualFold(v string) predicate.Account {
+	return predicate.Account(sql.FieldEqualFold(FieldLifecycleState, v))
+}
+
+// LifecycleStateContainsFold applies the ContainsFold predicate on the "lifecycle_state" field.
+func LifecycleStateContainsFold(v string) predicate.Account {
+	return predicate.Account(sql.FieldContainsFold(FieldLifecycleState, v))
+}
+
+// HealthScoreEQ applies the EQ predicate on the "health_score" field.
+func HealthScoreEQ(v int) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldHealthScore, v))
+}
+
+// HealthScoreNEQ applies the NEQ predicate on the "health_score" field.
+func HealthScoreNEQ(v int) predicate.Account {
+	return predicate.Account(sql.FieldNEQ(FieldHealthScore, v))
+}
+
+// HealthScoreIn applies the In predicate on the "health_score" field.
+func HealthScoreIn(vs ...int) predicate.Account {
+	return predicate.Account(sql.FieldIn(FieldHealthScore, vs...))
+}
+
+// HealthScoreNotIn applies the NotIn predicate on the "health_score" field.
+func HealthScoreNotIn(vs ...int) predicate.Account {
+	return predicate.Account(sql.FieldNotIn(FieldHealthScore, vs...))
+}
+
+// HealthScoreGT applies the GT predicate on the "health_score" field.
+func HealthScoreGT(v int) predicate.Account {
+	return predicate.Account(sql.FieldGT(FieldHealthScore, v))
+}
+
+// HealthScoreGTE applies the GTE predicate on the "health_score" field.
+func HealthScoreGTE(v int) predicate.Account {
+	return predicate.Account(sql.FieldGTE(FieldHealthScore, v))
+}
+
+// HealthScoreLT applies the LT predicate on the "health_score" field.
+func HealthScoreLT(v int) predicate.Account {
+	return predicate.Account(sql.FieldLT(FieldHealthScore, v))
+}
+
+// HealthScoreLTE applies the LTE predicate on the "health_score" field.
+func HealthScoreLTE(v int) predicate.Account {
+	return predicate.Account(sql.FieldLTE(FieldHealthScore, v))
+}
+
+// ConsecutiveFailuresEQ applies the EQ predicate on the "consecutive_failures" field.
+func ConsecutiveFailuresEQ(v int) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldConsecutiveFailures, v))
+}
+
+// ConsecutiveFailuresNEQ applies the NEQ predicate on the "consecutive_failures" field.
+func ConsecutiveFailuresNEQ(v int) predicate.Account {
+	return predicate.Account(sql.FieldNEQ(FieldConsecutiveFailures, v))
+}
+
+// ConsecutiveFailuresIn applies the In predicate on the "consecutive_failures" field.
+func ConsecutiveFailuresIn(vs ...int) predicate.Account {
+	return predicate.Account(sql.FieldIn(FieldConsecutiveFailures, vs...))
+}
+
+// ConsecutiveFailuresNotIn applies the NotIn predicate on the "consecutive_failures" field.
+func ConsecutiveFailuresNotIn(vs ...int) predicate.Account {
+	return predicate.Account(sql.FieldNotIn(FieldConsecutiveFailures, vs...))
+}
+
+// ConsecutiveFailuresGT applies the GT predicate on the "consecutive_failures" field.
+func ConsecutiveFailuresGT(v int) predicate.Account {
+	return predicate.Account(sql.FieldGT(FieldConsecutiveFailures, v))
+}
+
+// ConsecutiveFailuresGTE applies the GTE predicate on the "consecutive_failures" field.
+func ConsecutiveFailuresGTE(v int) predicate.Account {
+	return predicate.Account(sql.FieldGTE(FieldConsecutiveFailures, v))
+}
+
+// ConsecutiveFailuresLT applies the LT predicate on the "consecutive_failures" field.
+func ConsecutiveFailuresLT(v int) predicate.Account {
+	return predicate.Account(sql.FieldLT(FieldConsecutiveFailures, v))
+}
+
+// ConsecutiveFailuresLTE applies the LTE predicate on the "consecutive_failures" field.
+func ConsecutiveFailuresLTE(v int) predicate.Account {
+	return predicate.Account(sql.FieldLTE(FieldConsecutiveFailures, v))
+}
+
+// StateChangedAtEQ applies the EQ predicate on the "state_changed_at" field.
+func StateChangedAtEQ(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldStateChangedAt, v))
+}
+
+// StateChangedAtNEQ applies the NEQ predicate on the "state_changed_at" field.
+func StateChangedAtNEQ(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldNEQ(FieldStateChangedAt, v))
+}
+
+// StateChangedAtIn applies the In predicate on the "state_changed_at" field.
+func StateChangedAtIn(vs ...time.Time) predicate.Account {
+	return predicate.Account(sql.FieldIn(FieldStateChangedAt, vs...))
+}
+
+// StateChangedAtNotIn applies the NotIn predicate on the "state_changed_at" field.
+func StateChangedAtNotIn(vs ...time.Time) predicate.Account {
+	return predicate.Account(sql.FieldNotIn(FieldStateChangedAt, vs...))
+}
+
+// StateChangedAtGT applies the GT predicate on the "state_changed_at" field.
+func StateChangedAtGT(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldGT(FieldStateChangedAt, v))
+}
+
+// StateChangedAtGTE applies the GTE predicate on the "state_changed_at" field.
+func StateChangedAtGTE(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldGTE(FieldStateChangedAt, v))
+}
+
+// StateChangedAtLT applies the LT predicate on the "state_changed_at" field.
+func StateChangedAtLT(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldLT(FieldStateChangedAt, v))
+}
+
+// StateChangedAtLTE applies the LTE predicate on the "state_changed_at" field.
+func StateChangedAtLTE(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldLTE(FieldStateChangedAt, v))
+}
+
+// WarmupUntilEQ applies the EQ predicate on the "warmup_until" field.
+func WarmupUntilEQ(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldWarmupUntil, v))
+}
+
+// WarmupUntilNEQ applies the NEQ predicate on the "warmup_until" field.
+func WarmupUntilNEQ(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldNEQ(FieldWarmupUntil, v))
+}
+
+// WarmupUntilIn applies the In predicate on the "warmup_until" field.
+func WarmupUntilIn(vs ...time.Time) predicate.Account {
+	return predicate.Account(sql.FieldIn(FieldWarmupUntil, vs...))
+}
+
+// WarmupUntilNotIn applies the NotIn predicate on the "warmup_until" field.
+func WarmupUntilNotIn(vs ...time.Time) predicate.Account {
+	return predicate.Account(sql.FieldNotIn(FieldWarmupUntil, vs...))
+}
+
+// WarmupUntilGT applies the GT predicate on the "warmup_until" field.
+func WarmupUntilGT(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldGT(FieldWarmupUntil, v))
+}
+
+// WarmupUntilGTE applies the GTE predicate on the "warmup_until" field.
+func WarmupUntilGTE(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldGTE(FieldWarmupUntil, v))
+}
+
+// WarmupUntilLT applies the LT predicate on the "warmup_until" field.
+func WarmupUntilLT(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldLT(FieldWarmupUntil, v))
+}
+
+// WarmupUntilLTE applies the LTE predicate on the "warmup_until" field.
+func WarmupUntilLTE(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldLTE(FieldWarmupUntil, v))
+}
+
+// WarmupUntilIsNil applies the IsNil predicate on the "warmup_until" field.
+func WarmupUntilIsNil() predicate.Account {
+	return predicate.Account(sql.FieldIsNull(FieldWarmupUntil))
+}
+
+// WarmupUntilNotNil applies the NotNil predicate on the "warmup_until" field.
+func WarmupUntilNotNil() predicate.Account {
+	return predicate.Account(sql.FieldNotNull(FieldWarmupUntil))
+}
+
+// QuarantineReasonEQ applies the EQ predicate on the "quarantine_reason" field.
+func QuarantineReasonEQ(v string) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonNEQ applies the NEQ predicate on the "quarantine_reason" field.
+func QuarantineReasonNEQ(v string) predicate.Account {
+	return predicate.Account(sql.FieldNEQ(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonIn applies the In predicate on the "quarantine_reason" field.
+func QuarantineReasonIn(vs ...string) predicate.Account {
+	return predicate.Account(sql.FieldIn(FieldQuarantineReason, vs...))
+}
+
+// QuarantineReasonNotIn applies the NotIn predicate on the "quarantine_reason" field.
+func QuarantineReasonNotIn(vs ...string) predicate.Account {
+	return predicate.Account(sql.FieldNotIn(FieldQuarantineReason, vs...))
+}
+
+// QuarantineReasonGT applies the GT predicate on the "quarantine_reason" field.
+func QuarantineReasonGT(v string) predicate.Account {
+	return predicate.Account(sql.FieldGT(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonGTE applies the GTE predicate on the "quarantine_reason" field.
+func QuarantineReasonGTE(v string) predicate.Account {
+	return predicate.Account(sql.FieldGTE(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonLT applies the LT predicate on the "quarantine_reason" field.
+func QuarantineReasonLT(v string) predicate.Account {
+	return predicate.Account(sql.FieldLT(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonLTE applies the LTE predicate on the "quarantine_reason" field.
+func QuarantineReasonLTE(v string) predicate.Account {
+	return predicate.Account(sql.FieldLTE(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonContains applies the Contains predicate on the "quarantine_reason" field.
+func QuarantineReasonContains(v string) predicate.Account {
+	return predicate.Account(sql.FieldContains(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonHasPrefix applies the HasPrefix predicate on the "quarantine_reason" field.
+func QuarantineReasonHasPrefix(v string) predicate.Account {
+	return predicate.Account(sql.FieldHasPrefix(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonHasSuffix applies the HasSuffix predicate on the "quarantine_reason" field.
+func QuarantineReasonHasSuffix(v string) predicate.Account {
+	return predicate.Account(sql.FieldHasSuffix(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonIsNil applies the IsNil predicate on the "quarantine_reason" field.
+func QuarantineReasonIsNil() predicate.Account {
+	return predicate.Account(sql.FieldIsNull(FieldQuarantineReason))
+}
+
+// QuarantineReasonNotNil applies the NotNil predicate on the "quarantine_reason" field.
+func QuarantineReasonNotNil() predicate.Account {
+	return predicate.Account(sql.FieldNotNull(FieldQuarantineReason))
+}
+
+// QuarantineReasonEqualFold applies the EqualFold predicate on the "quarantine_reason" field.
+func QuarantineReasonEqualFold(v string) predicate.Account {
+	return predicate.Account(sql.FieldEqualFold(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonContainsFold applies the ContainsFold predicate on the "quarantine_reason" field.
+func QuarantineReasonContainsFold(v string) predicate.Account {
+	return predicate.Account(sql.FieldContainsFold(FieldQuarantineReason, v))
 }
 
 // HasGroups applies the HasEdge predicate on the "groups" edge.

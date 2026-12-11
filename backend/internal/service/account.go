@@ -2,6 +2,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -21,6 +22,38 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
+
+// Account lifecycle state constants (6-state FSM) re-exported from domain.
+const (
+	AccountLifecycleWarmup      = domain.LifecycleWarmup
+	AccountLifecycleActive      = domain.LifecycleActive
+	AccountLifecycleCooldown    = domain.LifecycleCooldown
+	AccountLifecycleSuspect     = domain.LifecycleSuspect
+	AccountLifecycleQuarantined = domain.LifecycleQuarantined
+	AccountLifecycleDead        = domain.LifecycleDead
+)
+
+// AccountLifecycleUpdate carries atomic updates to an account's lifecycle FSM
+// and health fields. Pointer fields that are nil are left unchanged unless the
+// corresponding Clear* flag is set.
+type AccountLifecycleUpdate struct {
+	LifecycleState        string
+	HealthScore           *int
+	ConsecutiveFailures   *int
+	StateChangedAt        *time.Time
+	WarmupUntil           *time.Time
+	ClearWarmupUntil      bool
+	QuarantineReason      *string
+	ClearQuarantineReason bool
+	Schedulable           *bool
+}
+
+// AccountLifecycleRepository defines narrow persistence operations for the
+// 6-state account lifecycle FSM without breaking existing AccountRepository mocks.
+type AccountLifecycleRepository interface {
+	UpdateLifecycleState(ctx context.Context, accountID int64, update AccountLifecycleUpdate) error
+	BulkQuarantineByProxyIDs(ctx context.Context, proxyIDs []int64, reason string) ([]int64, error)
+}
 
 type Account struct {
 	ID                      int64
@@ -62,6 +95,13 @@ type Account struct {
 
 	ParentAccountID *int64 // non-nil → 影子账号（不持凭据，透传母账号凭据）
 	QuotaDimension  string // 用量维度："" / "global" / "spark"
+
+	LifecycleState      string
+	HealthScore         int
+	ConsecutiveFailures int
+	StateChangedAt      time.Time
+	WarmupUntil         *time.Time
+	QuarantineReason    string
 
 	Proxy         *Proxy
 	AccountGroups []AccountGroup
@@ -211,8 +251,71 @@ func (a *Account) EffectiveLoadFactor() int {
 	return 1
 }
 
+// EffectiveLifecycleState returns the normalized lifecycle_state, defaulting to
+// AccountLifecycleActive when empty so existing in-memory test fixtures and
+// legacy cached snapshots remain compatible.
+func (a *Account) EffectiveLifecycleState() string {
+	if a == nil {
+		return AccountLifecycleActive
+	}
+	state := strings.ToLower(strings.TrimSpace(a.LifecycleState))
+	if state == "" {
+		return AccountLifecycleActive
+	}
+	return state
+}
+
+// IsHealthyLifecycle reports whether the account is in a healthy lifecycle
+// state (active or warmup). Suspect, cooldown, quarantined, and dead return false.
+func (a *Account) IsHealthyLifecycle() bool {
+	if a == nil {
+		return false
+	}
+	switch a.EffectiveLifecycleState() {
+	case AccountLifecycleActive, AccountLifecycleWarmup:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsLifecycleSchedulable reports whether the account's lifecycle state admits
+// traffic: active, warmup (concurrency capped to 1), and suspect (concurrency
+// capped to 1 so real requests can earn 3 consecutive 2xx recoveries without
+// active synthetic probes). Cooldown, quarantined, and dead return false.
+func (a *Account) IsLifecycleSchedulable() bool {
+	if a == nil {
+		return false
+	}
+	switch a.EffectiveLifecycleState() {
+	case AccountLifecycleActive, AccountLifecycleWarmup, AccountLifecycleSuspect:
+		return true
+	default:
+		return false
+	}
+}
+
+// EffectiveConcurrency returns the effective maximum concurrency for this account.
+// Accounts in warmup or suspect lifecycle states are strictly capped to 1.
+func (a *Account) EffectiveConcurrency() int {
+	if a == nil {
+		return 1
+	}
+	switch a.EffectiveLifecycleState() {
+	case AccountLifecycleWarmup, AccountLifecycleSuspect:
+		return 1
+	}
+	if a.Concurrency > 0 {
+		return a.Concurrency
+	}
+	return 1
+}
+
 func (a *Account) IsSchedulable() bool {
-	if !a.IsActive() || !a.Schedulable {
+	if a == nil || !a.IsActive() || !a.Schedulable {
+		return false
+	}
+	if !a.IsLifecycleSchedulable() {
 		return false
 	}
 	now := time.Now()

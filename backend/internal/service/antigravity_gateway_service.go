@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
@@ -66,6 +68,9 @@ const (
 
 	// MODEL_CAPACITY_EXHAUSTED 全局去重：重试全部失败后的 cooldown 时间
 	antigravityModelCapacityCooldown = 10 * time.Second
+
+	// antigravityTestConnThrottleTTL 手动连通性测试的同账号冷却窗口（仅限人工触发，禁止高频探测 Google）
+	antigravityTestConnThrottleTTL = 5 * time.Minute
 )
 
 // antigravityPassthroughErrorMessages 透传给客户端的错误消息白名单（小写）
@@ -87,7 +92,11 @@ const (
 
 const antigravityProjectIDFallbackCredentialKey = "antigravity_project_id"
 
-var errAntigravityProjectIDRequired = errors.New("该 standard-tier Antigravity 账号需配置 project_id")
+var (
+	errAntigravityProjectIDRequired = errors.New("该 standard-tier Antigravity 账号需配置 project_id")
+	// ErrAntigravityTestConnectionThrottled 表示同一 Antigravity 账号在 5 分钟冷却窗口内重复发起手动连通性测试。
+	ErrAntigravityTestConnectionThrottled = errors.New("antigravity test connection throttled: please wait 5 minutes between manual tests for the same account")
+)
 
 // AntigravityAccountSwitchError 账号切换信号
 // 当账号限流时间超过阈值时，通知上层切换账号
@@ -157,20 +166,122 @@ func (e *PromptTooLongError) Error() string {
 
 // AntigravityGatewayService 处理 Antigravity 平台的 API 转发
 type AntigravityGatewayService struct {
-	accountRepo         AccountRepository
-	tokenProvider       *AntigravityTokenProvider
-	rateLimitService    *RateLimitService
-	httpUpstream        HTTPUpstream
-	settingService      *SettingService
-	cache               GatewayCache // 用于模型级限流时清除粘性会话绑定
-	schedulerSnapshot   *SchedulerSnapshotService
-	internal500Cache    Internal500CounterCache // INTERNAL 500 渐进惩罚计数器
-	tlsFPProfileService *TLSFingerprintProfileService
+	accountRepo          AccountRepository
+	tokenProvider        *AntigravityTokenProvider
+	rateLimitService     *RateLimitService
+	httpUpstream         HTTPUpstream
+	settingService       *SettingService
+	cache                GatewayCache // 用于模型级限流时清除粘性会话绑定
+	schedulerSnapshot    *SchedulerSnapshotService
+	internal500Cache     Internal500CounterCache // INTERNAL 500 渐进惩罚计数器
+	tlsFPProfileService  *TLSFingerprintProfileService
+	responseHeaderFilter *responseheaders.CompiledHeaderFilter
+	testConnThrottleMu   sync.Mutex
+	testConnLastAt       map[int64]time.Time
+	nowFunc              func() time.Time
 }
 
 // SetTLSFingerprintProfileService 注入 TLS 指纹模板服务（用于 DoWithTLS 账号级指纹解析）
 func (s *AntigravityGatewayService) SetTLSFingerprintProfileService(svc *TLSFingerprintProfileService) {
 	s.tlsFPProfileService = svc
+}
+
+// SetResponseHeaderFilter 注入响应头过滤器（自动叠加 Antigravity 默认敏感头剥离规则，供 Wire 注入使用）
+func (s *AntigravityGatewayService) SetResponseHeaderFilter(filter *responseheaders.CompiledHeaderFilter) {
+	if s == nil {
+		return
+	}
+	s.responseHeaderFilter = responseheaders.WrapAntigravityHeaderFilter(filter)
+}
+
+func (s *AntigravityGatewayService) effectiveResponseHeaderFilter() *responseheaders.CompiledHeaderFilter {
+	if s == nil || s.responseHeaderFilter == nil {
+		return responseheaders.DefaultAntigravityHeaderFilter()
+	}
+	return responseheaders.WrapAntigravityHeaderFilter(s.responseHeaderFilter)
+}
+
+// writeFilteredResponseHeaders 使用 Antigravity 响应头过滤器将安全响应头写入 dst，
+// 并确保出站 X-Request-Id 始终为网关生成的 Trace ID（绝不透传上游原始 x-request-id）。
+func (s *AntigravityGatewayService) writeFilteredResponseHeaders(dst http.Header, src http.Header) {
+	responseheaders.WriteFilteredHeadersWithTraceID(dst, src, s.effectiveResponseHeaderFilter(), "")
+}
+
+func (s *AntigravityGatewayService) writeAntigravityResponseHeaders(c *gin.Context, src http.Header, preserveContentType bool) string {
+	if c == nil || c.Writer == nil {
+		return ""
+	}
+	traceID := gatewayTraceIDFromGinContext(c)
+	filteredSrc := src
+	if !preserveContentType && src != nil {
+		filteredSrc = cloneHeadersWithoutContentMeta(src)
+	}
+	return responseheaders.WriteFilteredHeadersWithTraceID(c.Writer.Header(), filteredSrc, s.effectiveResponseHeaderFilter(), traceID)
+}
+
+func gatewayTraceIDFromGinContext(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
+	if c.Request != nil {
+		if rid, ok := c.Request.Context().Value(ctxkey.RequestID).(string); ok {
+			if trimmed := strings.TrimSpace(rid); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+func cloneHeadersWithoutContentMeta(src http.Header) http.Header {
+	cloned := make(http.Header, len(src))
+	for key, values := range src {
+		lower := strings.ToLower(key)
+		if lower == "content-type" || lower == "content-encoding" {
+			continue
+		}
+		cloned[key] = append([]string(nil), values...)
+	}
+	return cloned
+}
+
+func (s *AntigravityGatewayService) now() time.Time {
+	if s != nil && s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
+}
+
+func (s *AntigravityGatewayService) acquireTestConnectionThrottle(accountID int64) error {
+	if s == nil {
+		return nil
+	}
+	now := s.now()
+	s.testConnThrottleMu.Lock()
+	defer s.testConnThrottleMu.Unlock()
+	if s.testConnLastAt == nil {
+		s.testConnLastAt = make(map[int64]time.Time)
+	}
+	for id, ts := range s.testConnLastAt {
+		if now.Sub(ts) >= antigravityTestConnThrottleTTL {
+			delete(s.testConnLastAt, id)
+		}
+	}
+	if last, ok := s.testConnLastAt[accountID]; ok {
+		elapsed := now.Sub(last)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		if remaining := antigravityTestConnThrottleTTL - elapsed; remaining > 0 {
+			retryAfterSec := int(math.Ceil(remaining.Seconds()))
+			if retryAfterSec < 1 {
+				retryAfterSec = 1
+			}
+			return fmt.Errorf("%w (retry after %ds)", ErrAntigravityTestConnectionThrottled, retryAfterSec)
+		}
+	}
+	s.testConnLastAt[accountID] = now
+	return nil
 }
 
 func (s *AntigravityGatewayService) doAntigravityUpstream(
@@ -455,14 +566,11 @@ func (s *AntigravityGatewayService) TestConnection(ctx context.Context, account 
 
 // TestConnectionWithPrompt 测试 Antigravity 账号连接，支持为图片生成模型指定测试提示词。
 func (s *AntigravityGatewayService) TestConnectionWithPrompt(ctx context.Context, account *Account, modelID string, prompt string) (*TestConnectionResult, error) {
-
-	// 获取 token
+	if account == nil {
+		return nil, errAntigravityProjectIDRequired
+	}
 	if s.tokenProvider == nil {
 		return nil, errors.New("antigravity token provider not configured")
-	}
-	accessToken, err := s.tokenProvider.GetAccessToken(ctx, account)
-	if err != nil {
-		return nil, fmt.Errorf("获取 access_token 失败: %w", err)
 	}
 
 	projectID, err := resolveAntigravityProjectID(account)
@@ -474,6 +582,17 @@ func (s *AntigravityGatewayService) TestConnectionWithPrompt(ctx context.Context
 	mappedModel := s.getMappedModel(account, modelID)
 	if mappedModel == "" {
 		return nil, fmt.Errorf("model %s not in whitelist", modelID)
+	}
+
+	// 同账号 5 分钟冷却节流：避免人工高频手动探测触发上游风控
+	if err := s.acquireTestConnectionThrottle(account.ID); err != nil {
+		return nil, err
+	}
+
+	// 获取 token
+	accessToken, err := s.tokenProvider.GetAccessToken(ctx, account)
+	if err != nil {
+		return nil, fmt.Errorf("获取 access_token 失败: %w", err)
 	}
 
 	// 构建请求体

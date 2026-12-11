@@ -78,6 +78,18 @@ const (
 	FieldParentAccountID = "parent_account_id"
 	// FieldQuotaDimension holds the string denoting the quota_dimension field in the database.
 	FieldQuotaDimension = "quota_dimension"
+	// FieldLifecycleState holds the string denoting the lifecycle_state field in the database.
+	FieldLifecycleState = "lifecycle_state"
+	// FieldHealthScore holds the string denoting the health_score field in the database.
+	FieldHealthScore = "health_score"
+	// FieldConsecutiveFailures holds the string denoting the consecutive_failures field in the database.
+	FieldConsecutiveFailures = "consecutive_failures"
+	// FieldStateChangedAt holds the string denoting the state_changed_at field in the database.
+	FieldStateChangedAt = "state_changed_at"
+	// FieldWarmupUntil holds the string denoting the warmup_until field in the database.
+	FieldWarmupUntil = "warmup_until"
+	// FieldQuarantineReason holds the string denoting the quarantine_reason field in the database.
+	FieldQuarantineReason = "quarantine_reason"
 	// EdgeGroups holds the string denoting the groups edge name in mutations.
 	EdgeGroups = "groups"
 	// EdgeProxy holds the string denoting the proxy edge name in mutations.
@@ -162,6 +174,12 @@ var Columns = []string{
 	FieldSessionWindowStatus,
 	FieldParentAccountID,
 	FieldQuotaDimension,
+	FieldLifecycleState,
+	FieldHealthScore,
+	FieldConsecutiveFailures,
+	FieldStateChangedAt,
+	FieldWarmupUntil,
+	FieldQuarantineReason,
 }
 
 var (
@@ -220,6 +238,16 @@ var (
 	DefaultSchedulable bool
 	// SessionWindowStatusValidator is a validator for the "session_window_status" field. It is called by the builders before save.
 	SessionWindowStatusValidator func(string) error
+	// DefaultLifecycleState holds the default value on creation for the "lifecycle_state" field.
+	DefaultLifecycleState string
+	// LifecycleStateValidator is a validator for the "lifecycle_state" field. It is called by the builders before save.
+	LifecycleStateValidator func(string) error
+	// DefaultHealthScore holds the default value on creation for the "health_score" field.
+	DefaultHealthScore int
+	// DefaultConsecutiveFailures holds the default value on creation for the "consecutive_failures" field.
+	DefaultConsecutiveFailures int
+	// DefaultStateChangedAt holds the default value on creation for the "state_changed_at" field.
+	DefaultStateChangedAt func() time.Time
 )
 
 // QuotaDimension defines the type for the "quota_dimension" enum field.
@@ -399,6 +427,36 @@ func ByParentAccountID(opts ...sql.OrderTermOption) OrderOption {
 // ByQuotaDimension orders the results by the quota_dimension field.
 func ByQuotaDimension(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldQuotaDimension, opts...).ToFunc()
+}
+
+// ByLifecycleState orders the results by the lifecycle_state field.
+func ByLifecycleState(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldLifecycleState, opts...).ToFunc()
+}
+
+// ByHealthScore orders the results by the health_score field.
+func ByHealthScore(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldHealthScore, opts...).ToFunc()
+}
+
+// ByConsecutiveFailures orders the results by the consecutive_failures field.
+func ByConsecutiveFailures(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldConsecutiveFailures, opts...).ToFunc()
+}
+
+// ByStateChangedAt orders the results by the state_changed_at field.
+func ByStateChangedAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldStateChangedAt, opts...).ToFunc()
+}
+
+// ByWarmupUntil orders the results by the warmup_until field.
+func ByWarmupUntil(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldWarmupUntil, opts...).ToFunc()
+}
+
+// ByQuarantineReason orders the results by the quarantine_reason field.
+func ByQuarantineReason(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldQuarantineReason, opts...).ToFunc()
 }
 
 // ByGroupsCount orders the results by groups count.

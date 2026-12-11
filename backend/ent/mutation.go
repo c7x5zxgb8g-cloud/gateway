@@ -2319,6 +2319,14 @@ type AccountMutation struct {
 	session_window_end          *time.Time
 	session_window_status       *string
 	quota_dimension             *account.QuotaDimension
+	lifecycle_state             *string
+	health_score                *int
+	addhealth_score             *int
+	consecutive_failures        *int
+	addconsecutive_failures     *int
+	state_changed_at            *time.Time
+	warmup_until                *time.Time
+	quarantine_reason           *string
 	clearedFields               map[string]struct{}
 	groups                      map[int64]struct{}
 	removedgroups               map[int64]struct{}
@@ -3875,6 +3883,288 @@ func (m *AccountMutation) ResetQuotaDimension() {
 	m.quota_dimension = nil
 }
 
+// SetLifecycleState sets the "lifecycle_state" field.
+func (m *AccountMutation) SetLifecycleState(s string) {
+	m.lifecycle_state = &s
+}
+
+// LifecycleState returns the value of the "lifecycle_state" field in the mutation.
+func (m *AccountMutation) LifecycleState() (r string, exists bool) {
+	v := m.lifecycle_state
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldLifecycleState returns the old "lifecycle_state" field's value of the Account entity.
+// If the Account object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AccountMutation) OldLifecycleState(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldLifecycleState is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldLifecycleState requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldLifecycleState: %w", err)
+	}
+	return oldValue.LifecycleState, nil
+}
+
+// ResetLifecycleState resets all changes to the "lifecycle_state" field.
+func (m *AccountMutation) ResetLifecycleState() {
+	m.lifecycle_state = nil
+}
+
+// SetHealthScore sets the "health_score" field.
+func (m *AccountMutation) SetHealthScore(i int) {
+	m.health_score = &i
+	m.addhealth_score = nil
+}
+
+// HealthScore returns the value of the "health_score" field in the mutation.
+func (m *AccountMutation) HealthScore() (r int, exists bool) {
+	v := m.health_score
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldHealthScore returns the old "health_score" field's value of the Account entity.
+// If the Account object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AccountMutation) OldHealthScore(ctx context.Context) (v int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldHealthScore is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldHealthScore requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldHealthScore: %w", err)
+	}
+	return oldValue.HealthScore, nil
+}
+
+// AddHealthScore adds i to the "health_score" field.
+func (m *AccountMutation) AddHealthScore(i int) {
+	if m.addhealth_score != nil {
+		*m.addhealth_score += i
+	} else {
+		m.addhealth_score = &i
+	}
+}
+
+// AddedHealthScore returns the value that was added to the "health_score" field in this mutation.
+func (m *AccountMutation) AddedHealthScore() (r int, exists bool) {
+	v := m.addhealth_score
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetHealthScore resets all changes to the "health_score" field.
+func (m *AccountMutation) ResetHealthScore() {
+	m.health_score = nil
+	m.addhealth_score = nil
+}
+
+// SetConsecutiveFailures sets the "consecutive_failures" field.
+func (m *AccountMutation) SetConsecutiveFailures(i int) {
+	m.consecutive_failures = &i
+	m.addconsecutive_failures = nil
+}
+
+// ConsecutiveFailures returns the value of the "consecutive_failures" field in the mutation.
+func (m *AccountMutation) ConsecutiveFailures() (r int, exists bool) {
+	v := m.consecutive_failures
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldConsecutiveFailures returns the old "consecutive_failures" field's value of the Account entity.
+// If the Account object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AccountMutation) OldConsecutiveFailures(ctx context.Context) (v int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldConsecutiveFailures is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldConsecutiveFailures requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldConsecutiveFailures: %w", err)
+	}
+	return oldValue.ConsecutiveFailures, nil
+}
+
+// AddConsecutiveFailures adds i to the "consecutive_failures" field.
+func (m *AccountMutation) AddConsecutiveFailures(i int) {
+	if m.addconsecutive_failures != nil {
+		*m.addconsecutive_failures += i
+	} else {
+		m.addconsecutive_failures = &i
+	}
+}
+
+// AddedConsecutiveFailures returns the value that was added to the "consecutive_failures" field in this mutation.
+func (m *AccountMutation) AddedConsecutiveFailures() (r int, exists bool) {
+	v := m.addconsecutive_failures
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetConsecutiveFailures resets all changes to the "consecutive_failures" field.
+func (m *AccountMutation) ResetConsecutiveFailures() {
+	m.consecutive_failures = nil
+	m.addconsecutive_failures = nil
+}
+
+// SetStateChangedAt sets the "state_changed_at" field.
+func (m *AccountMutation) SetStateChangedAt(t time.Time) {
+	m.state_changed_at = &t
+}
+
+// StateChangedAt returns the value of the "state_changed_at" field in the mutation.
+func (m *AccountMutation) StateChangedAt() (r time.Time, exists bool) {
+	v := m.state_changed_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldStateChangedAt returns the old "state_changed_at" field's value of the Account entity.
+// If the Account object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AccountMutation) OldStateChangedAt(ctx context.Context) (v time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldStateChangedAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldStateChangedAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldStateChangedAt: %w", err)
+	}
+	return oldValue.StateChangedAt, nil
+}
+
+// ResetStateChangedAt resets all changes to the "state_changed_at" field.
+func (m *AccountMutation) ResetStateChangedAt() {
+	m.state_changed_at = nil
+}
+
+// SetWarmupUntil sets the "warmup_until" field.
+func (m *AccountMutation) SetWarmupUntil(t time.Time) {
+	m.warmup_until = &t
+}
+
+// WarmupUntil returns the value of the "warmup_until" field in the mutation.
+func (m *AccountMutation) WarmupUntil() (r time.Time, exists bool) {
+	v := m.warmup_until
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldWarmupUntil returns the old "warmup_until" field's value of the Account entity.
+// If the Account object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AccountMutation) OldWarmupUntil(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldWarmupUntil is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldWarmupUntil requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldWarmupUntil: %w", err)
+	}
+	return oldValue.WarmupUntil, nil
+}
+
+// ClearWarmupUntil clears the value of the "warmup_until" field.
+func (m *AccountMutation) ClearWarmupUntil() {
+	m.warmup_until = nil
+	m.clearedFields[account.FieldWarmupUntil] = struct{}{}
+}
+
+// WarmupUntilCleared returns if the "warmup_until" field was cleared in this mutation.
+func (m *AccountMutation) WarmupUntilCleared() bool {
+	_, ok := m.clearedFields[account.FieldWarmupUntil]
+	return ok
+}
+
+// ResetWarmupUntil resets all changes to the "warmup_until" field.
+func (m *AccountMutation) ResetWarmupUntil() {
+	m.warmup_until = nil
+	delete(m.clearedFields, account.FieldWarmupUntil)
+}
+
+// SetQuarantineReason sets the "quarantine_reason" field.
+func (m *AccountMutation) SetQuarantineReason(s string) {
+	m.quarantine_reason = &s
+}
+
+// QuarantineReason returns the value of the "quarantine_reason" field in the mutation.
+func (m *AccountMutation) QuarantineReason() (r string, exists bool) {
+	v := m.quarantine_reason
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldQuarantineReason returns the old "quarantine_reason" field's value of the Account entity.
+// If the Account object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AccountMutation) OldQuarantineReason(ctx context.Context) (v *string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldQuarantineReason is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldQuarantineReason requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldQuarantineReason: %w", err)
+	}
+	return oldValue.QuarantineReason, nil
+}
+
+// ClearQuarantineReason clears the value of the "quarantine_reason" field.
+func (m *AccountMutation) ClearQuarantineReason() {
+	m.quarantine_reason = nil
+	m.clearedFields[account.FieldQuarantineReason] = struct{}{}
+}
+
+// QuarantineReasonCleared returns if the "quarantine_reason" field was cleared in this mutation.
+func (m *AccountMutation) QuarantineReasonCleared() bool {
+	_, ok := m.clearedFields[account.FieldQuarantineReason]
+	return ok
+}
+
+// ResetQuarantineReason resets all changes to the "quarantine_reason" field.
+func (m *AccountMutation) ResetQuarantineReason() {
+	m.quarantine_reason = nil
+	delete(m.clearedFields, account.FieldQuarantineReason)
+}
+
 // AddGroupIDs adds the "groups" edge to the Group entity by ids.
 func (m *AccountMutation) AddGroupIDs(ids ...int64) {
 	if m.groups == nil {
@@ -4138,7 +4428,7 @@ func (m *AccountMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *AccountMutation) Fields() []string {
-	fields := make([]string, 0, 31)
+	fields := make([]string, 0, 37)
 	if m.created_at != nil {
 		fields = append(fields, account.FieldCreatedAt)
 	}
@@ -4232,6 +4522,24 @@ func (m *AccountMutation) Fields() []string {
 	if m.quota_dimension != nil {
 		fields = append(fields, account.FieldQuotaDimension)
 	}
+	if m.lifecycle_state != nil {
+		fields = append(fields, account.FieldLifecycleState)
+	}
+	if m.health_score != nil {
+		fields = append(fields, account.FieldHealthScore)
+	}
+	if m.consecutive_failures != nil {
+		fields = append(fields, account.FieldConsecutiveFailures)
+	}
+	if m.state_changed_at != nil {
+		fields = append(fields, account.FieldStateChangedAt)
+	}
+	if m.warmup_until != nil {
+		fields = append(fields, account.FieldWarmupUntil)
+	}
+	if m.quarantine_reason != nil {
+		fields = append(fields, account.FieldQuarantineReason)
+	}
 	return fields
 }
 
@@ -4302,6 +4610,18 @@ func (m *AccountMutation) Field(name string) (ent.Value, bool) {
 		return m.ParentAccountID()
 	case account.FieldQuotaDimension:
 		return m.QuotaDimension()
+	case account.FieldLifecycleState:
+		return m.LifecycleState()
+	case account.FieldHealthScore:
+		return m.HealthScore()
+	case account.FieldConsecutiveFailures:
+		return m.ConsecutiveFailures()
+	case account.FieldStateChangedAt:
+		return m.StateChangedAt()
+	case account.FieldWarmupUntil:
+		return m.WarmupUntil()
+	case account.FieldQuarantineReason:
+		return m.QuarantineReason()
 	}
 	return nil, false
 }
@@ -4373,6 +4693,18 @@ func (m *AccountMutation) OldField(ctx context.Context, name string) (ent.Value,
 		return m.OldParentAccountID(ctx)
 	case account.FieldQuotaDimension:
 		return m.OldQuotaDimension(ctx)
+	case account.FieldLifecycleState:
+		return m.OldLifecycleState(ctx)
+	case account.FieldHealthScore:
+		return m.OldHealthScore(ctx)
+	case account.FieldConsecutiveFailures:
+		return m.OldConsecutiveFailures(ctx)
+	case account.FieldStateChangedAt:
+		return m.OldStateChangedAt(ctx)
+	case account.FieldWarmupUntil:
+		return m.OldWarmupUntil(ctx)
+	case account.FieldQuarantineReason:
+		return m.OldQuarantineReason(ctx)
 	}
 	return nil, fmt.Errorf("unknown Account field %s", name)
 }
@@ -4599,6 +4931,48 @@ func (m *AccountMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetQuotaDimension(v)
 		return nil
+	case account.FieldLifecycleState:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetLifecycleState(v)
+		return nil
+	case account.FieldHealthScore:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetHealthScore(v)
+		return nil
+	case account.FieldConsecutiveFailures:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetConsecutiveFailures(v)
+		return nil
+	case account.FieldStateChangedAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetStateChangedAt(v)
+		return nil
+	case account.FieldWarmupUntil:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetWarmupUntil(v)
+		return nil
+	case account.FieldQuarantineReason:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetQuarantineReason(v)
+		return nil
 	}
 	return fmt.Errorf("unknown Account field %s", name)
 }
@@ -4622,6 +4996,12 @@ func (m *AccountMutation) AddedFields() []string {
 	if m.addrate_multiplier != nil {
 		fields = append(fields, account.FieldRateMultiplier)
 	}
+	if m.addhealth_score != nil {
+		fields = append(fields, account.FieldHealthScore)
+	}
+	if m.addconsecutive_failures != nil {
+		fields = append(fields, account.FieldConsecutiveFailures)
+	}
 	return fields
 }
 
@@ -4640,6 +5020,10 @@ func (m *AccountMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedPriority()
 	case account.FieldRateMultiplier:
 		return m.AddedRateMultiplier()
+	case account.FieldHealthScore:
+		return m.AddedHealthScore()
+	case account.FieldConsecutiveFailures:
+		return m.AddedConsecutiveFailures()
 	}
 	return nil, false
 }
@@ -4683,6 +5067,20 @@ func (m *AccountMutation) AddField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.AddRateMultiplier(v)
+		return nil
+	case account.FieldHealthScore:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddHealthScore(v)
+		return nil
+	case account.FieldConsecutiveFailures:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddConsecutiveFailures(v)
 		return nil
 	}
 	return fmt.Errorf("unknown Account numeric field %s", name)
@@ -4742,6 +5140,12 @@ func (m *AccountMutation) ClearedFields() []string {
 	}
 	if m.FieldCleared(account.FieldParentAccountID) {
 		fields = append(fields, account.FieldParentAccountID)
+	}
+	if m.FieldCleared(account.FieldWarmupUntil) {
+		fields = append(fields, account.FieldWarmupUntil)
+	}
+	if m.FieldCleared(account.FieldQuarantineReason) {
+		fields = append(fields, account.FieldQuarantineReason)
 	}
 	return fields
 }
@@ -4807,6 +5211,12 @@ func (m *AccountMutation) ClearField(name string) error {
 		return nil
 	case account.FieldParentAccountID:
 		m.ClearParentAccountID()
+		return nil
+	case account.FieldWarmupUntil:
+		m.ClearWarmupUntil()
+		return nil
+	case account.FieldQuarantineReason:
+		m.ClearQuarantineReason()
 		return nil
 	}
 	return fmt.Errorf("unknown Account nullable field %s", name)
@@ -4908,6 +5318,24 @@ func (m *AccountMutation) ResetField(name string) error {
 		return nil
 	case account.FieldQuotaDimension:
 		m.ResetQuotaDimension()
+		return nil
+	case account.FieldLifecycleState:
+		m.ResetLifecycleState()
+		return nil
+	case account.FieldHealthScore:
+		m.ResetHealthScore()
+		return nil
+	case account.FieldConsecutiveFailures:
+		m.ResetConsecutiveFailures()
+		return nil
+	case account.FieldStateChangedAt:
+		m.ResetStateChangedAt()
+		return nil
+	case account.FieldWarmupUntil:
+		m.ResetWarmupUntil()
+		return nil
+	case account.FieldQuarantineReason:
+		m.ResetQuarantineReason()
 		return nil
 	}
 	return fmt.Errorf("unknown Account field %s", name)

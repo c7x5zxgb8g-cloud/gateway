@@ -441,9 +441,7 @@ func (s *AntigravityGatewayService) consumeAntigravityCompatResponse(
 	}
 
 	requestID := resp.Header.Get("x-request-id")
-	if requestID != "" {
-		c.Header("x-request-id", requestID)
-	}
+	s.writeAntigravityResponseHeaders(c, resp.Header, false)
 	streamResult, err := s.consumeAntigravityCompatSuccess(c, call, resp)
 	if err != nil {
 		return nil, err
@@ -541,6 +539,7 @@ func (s *AntigravityGatewayService) handleAntigravityCompatHTTPError(
 			ResponseHeaders: resp.Header.Clone(),
 		}
 	}
+	s.writeAntigravityResponseHeaders(c, resp.Header, false)
 	return s.writeMappedAntigravityCompatError(c, account, resp.StatusCode, resp.Header.Get("x-request-id"), body)
 }
 

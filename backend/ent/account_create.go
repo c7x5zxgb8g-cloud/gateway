@@ -419,6 +419,90 @@ func (_c *AccountCreate) SetNillableQuotaDimension(v *account.QuotaDimension) *A
 	return _c
 }
 
+// SetLifecycleState sets the "lifecycle_state" field.
+func (_c *AccountCreate) SetLifecycleState(v string) *AccountCreate {
+	_c.mutation.SetLifecycleState(v)
+	return _c
+}
+
+// SetNillableLifecycleState sets the "lifecycle_state" field if the given value is not nil.
+func (_c *AccountCreate) SetNillableLifecycleState(v *string) *AccountCreate {
+	if v != nil {
+		_c.SetLifecycleState(*v)
+	}
+	return _c
+}
+
+// SetHealthScore sets the "health_score" field.
+func (_c *AccountCreate) SetHealthScore(v int) *AccountCreate {
+	_c.mutation.SetHealthScore(v)
+	return _c
+}
+
+// SetNillableHealthScore sets the "health_score" field if the given value is not nil.
+func (_c *AccountCreate) SetNillableHealthScore(v *int) *AccountCreate {
+	if v != nil {
+		_c.SetHealthScore(*v)
+	}
+	return _c
+}
+
+// SetConsecutiveFailures sets the "consecutive_failures" field.
+func (_c *AccountCreate) SetConsecutiveFailures(v int) *AccountCreate {
+	_c.mutation.SetConsecutiveFailures(v)
+	return _c
+}
+
+// SetNillableConsecutiveFailures sets the "consecutive_failures" field if the given value is not nil.
+func (_c *AccountCreate) SetNillableConsecutiveFailures(v *int) *AccountCreate {
+	if v != nil {
+		_c.SetConsecutiveFailures(*v)
+	}
+	return _c
+}
+
+// SetStateChangedAt sets the "state_changed_at" field.
+func (_c *AccountCreate) SetStateChangedAt(v time.Time) *AccountCreate {
+	_c.mutation.SetStateChangedAt(v)
+	return _c
+}
+
+// SetNillableStateChangedAt sets the "state_changed_at" field if the given value is not nil.
+func (_c *AccountCreate) SetNillableStateChangedAt(v *time.Time) *AccountCreate {
+	if v != nil {
+		_c.SetStateChangedAt(*v)
+	}
+	return _c
+}
+
+// SetWarmupUntil sets the "warmup_until" field.
+func (_c *AccountCreate) SetWarmupUntil(v time.Time) *AccountCreate {
+	_c.mutation.SetWarmupUntil(v)
+	return _c
+}
+
+// SetNillableWarmupUntil sets the "warmup_until" field if the given value is not nil.
+func (_c *AccountCreate) SetNillableWarmupUntil(v *time.Time) *AccountCreate {
+	if v != nil {
+		_c.SetWarmupUntil(*v)
+	}
+	return _c
+}
+
+// SetQuarantineReason sets the "quarantine_reason" field.
+func (_c *AccountCreate) SetQuarantineReason(v string) *AccountCreate {
+	_c.mutation.SetQuarantineReason(v)
+	return _c
+}
+
+// SetNillableQuarantineReason sets the "quarantine_reason" field if the given value is not nil.
+func (_c *AccountCreate) SetNillableQuarantineReason(v *string) *AccountCreate {
+	if v != nil {
+		_c.SetQuarantineReason(*v)
+	}
+	return _c
+}
+
 // AddGroupIDs adds the "groups" edge to the Group entity by IDs.
 func (_c *AccountCreate) AddGroupIDs(ids ...int64) *AccountCreate {
 	_c.mutation.AddGroupIDs(ids...)
@@ -581,6 +665,25 @@ func (_c *AccountCreate) defaults() error {
 		v := account.DefaultQuotaDimension
 		_c.mutation.SetQuotaDimension(v)
 	}
+	if _, ok := _c.mutation.LifecycleState(); !ok {
+		v := account.DefaultLifecycleState
+		_c.mutation.SetLifecycleState(v)
+	}
+	if _, ok := _c.mutation.HealthScore(); !ok {
+		v := account.DefaultHealthScore
+		_c.mutation.SetHealthScore(v)
+	}
+	if _, ok := _c.mutation.ConsecutiveFailures(); !ok {
+		v := account.DefaultConsecutiveFailures
+		_c.mutation.SetConsecutiveFailures(v)
+	}
+	if _, ok := _c.mutation.StateChangedAt(); !ok {
+		if account.DefaultStateChangedAt == nil {
+			return fmt.Errorf("ent: uninitialized account.DefaultStateChangedAt (forgotten import ent/runtime?)")
+		}
+		v := account.DefaultStateChangedAt()
+		_c.mutation.SetStateChangedAt(v)
+	}
 	return nil
 }
 
@@ -657,6 +760,23 @@ func (_c *AccountCreate) check() error {
 		if err := account.QuotaDimensionValidator(v); err != nil {
 			return &ValidationError{Name: "quota_dimension", err: fmt.Errorf(`ent: validator failed for field "Account.quota_dimension": %w`, err)}
 		}
+	}
+	if _, ok := _c.mutation.LifecycleState(); !ok {
+		return &ValidationError{Name: "lifecycle_state", err: errors.New(`ent: missing required field "Account.lifecycle_state"`)}
+	}
+	if v, ok := _c.mutation.LifecycleState(); ok {
+		if err := account.LifecycleStateValidator(v); err != nil {
+			return &ValidationError{Name: "lifecycle_state", err: fmt.Errorf(`ent: validator failed for field "Account.lifecycle_state": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.HealthScore(); !ok {
+		return &ValidationError{Name: "health_score", err: errors.New(`ent: missing required field "Account.health_score"`)}
+	}
+	if _, ok := _c.mutation.ConsecutiveFailures(); !ok {
+		return &ValidationError{Name: "consecutive_failures", err: errors.New(`ent: missing required field "Account.consecutive_failures"`)}
+	}
+	if _, ok := _c.mutation.StateChangedAt(); !ok {
+		return &ValidationError{Name: "state_changed_at", err: errors.New(`ent: missing required field "Account.state_changed_at"`)}
 	}
 	return nil
 }
@@ -800,6 +920,30 @@ func (_c *AccountCreate) createSpec() (*Account, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.QuotaDimension(); ok {
 		_spec.SetField(account.FieldQuotaDimension, field.TypeEnum, value)
 		_node.QuotaDimension = value
+	}
+	if value, ok := _c.mutation.LifecycleState(); ok {
+		_spec.SetField(account.FieldLifecycleState, field.TypeString, value)
+		_node.LifecycleState = value
+	}
+	if value, ok := _c.mutation.HealthScore(); ok {
+		_spec.SetField(account.FieldHealthScore, field.TypeInt, value)
+		_node.HealthScore = value
+	}
+	if value, ok := _c.mutation.ConsecutiveFailures(); ok {
+		_spec.SetField(account.FieldConsecutiveFailures, field.TypeInt, value)
+		_node.ConsecutiveFailures = value
+	}
+	if value, ok := _c.mutation.StateChangedAt(); ok {
+		_spec.SetField(account.FieldStateChangedAt, field.TypeTime, value)
+		_node.StateChangedAt = value
+	}
+	if value, ok := _c.mutation.WarmupUntil(); ok {
+		_spec.SetField(account.FieldWarmupUntil, field.TypeTime, value)
+		_node.WarmupUntil = &value
+	}
+	if value, ok := _c.mutation.QuarantineReason(); ok {
+		_spec.SetField(account.FieldQuarantineReason, field.TypeString, value)
+		_node.QuarantineReason = &value
 	}
 	if nodes := _c.mutation.GroupsIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
@@ -1431,6 +1575,102 @@ func (u *AccountUpsert) UpdateQuotaDimension() *AccountUpsert {
 	return u
 }
 
+// SetLifecycleState sets the "lifecycle_state" field.
+func (u *AccountUpsert) SetLifecycleState(v string) *AccountUpsert {
+	u.Set(account.FieldLifecycleState, v)
+	return u
+}
+
+// UpdateLifecycleState sets the "lifecycle_state" field to the value that was provided on create.
+func (u *AccountUpsert) UpdateLifecycleState() *AccountUpsert {
+	u.SetExcluded(account.FieldLifecycleState)
+	return u
+}
+
+// SetHealthScore sets the "health_score" field.
+func (u *AccountUpsert) SetHealthScore(v int) *AccountUpsert {
+	u.Set(account.FieldHealthScore, v)
+	return u
+}
+
+// UpdateHealthScore sets the "health_score" field to the value that was provided on create.
+func (u *AccountUpsert) UpdateHealthScore() *AccountUpsert {
+	u.SetExcluded(account.FieldHealthScore)
+	return u
+}
+
+// AddHealthScore adds v to the "health_score" field.
+func (u *AccountUpsert) AddHealthScore(v int) *AccountUpsert {
+	u.Add(account.FieldHealthScore, v)
+	return u
+}
+
+// SetConsecutiveFailures sets the "consecutive_failures" field.
+func (u *AccountUpsert) SetConsecutiveFailures(v int) *AccountUpsert {
+	u.Set(account.FieldConsecutiveFailures, v)
+	return u
+}
+
+// UpdateConsecutiveFailures sets the "consecutive_failures" field to the value that was provided on create.
+func (u *AccountUpsert) UpdateConsecutiveFailures() *AccountUpsert {
+	u.SetExcluded(account.FieldConsecutiveFailures)
+	return u
+}
+
+// AddConsecutiveFailures adds v to the "consecutive_failures" field.
+func (u *AccountUpsert) AddConsecutiveFailures(v int) *AccountUpsert {
+	u.Add(account.FieldConsecutiveFailures, v)
+	return u
+}
+
+// SetStateChangedAt sets the "state_changed_at" field.
+func (u *AccountUpsert) SetStateChangedAt(v time.Time) *AccountUpsert {
+	u.Set(account.FieldStateChangedAt, v)
+	return u
+}
+
+// UpdateStateChangedAt sets the "state_changed_at" field to the value that was provided on create.
+func (u *AccountUpsert) UpdateStateChangedAt() *AccountUpsert {
+	u.SetExcluded(account.FieldStateChangedAt)
+	return u
+}
+
+// SetWarmupUntil sets the "warmup_until" field.
+func (u *AccountUpsert) SetWarmupUntil(v time.Time) *AccountUpsert {
+	u.Set(account.FieldWarmupUntil, v)
+	return u
+}
+
+// UpdateWarmupUntil sets the "warmup_until" field to the value that was provided on create.
+func (u *AccountUpsert) UpdateWarmupUntil() *AccountUpsert {
+	u.SetExcluded(account.FieldWarmupUntil)
+	return u
+}
+
+// ClearWarmupUntil clears the value of the "warmup_until" field.
+func (u *AccountUpsert) ClearWarmupUntil() *AccountUpsert {
+	u.SetNull(account.FieldWarmupUntil)
+	return u
+}
+
+// SetQuarantineReason sets the "quarantine_reason" field.
+func (u *AccountUpsert) SetQuarantineReason(v string) *AccountUpsert {
+	u.Set(account.FieldQuarantineReason, v)
+	return u
+}
+
+// UpdateQuarantineReason sets the "quarantine_reason" field to the value that was provided on create.
+func (u *AccountUpsert) UpdateQuarantineReason() *AccountUpsert {
+	u.SetExcluded(account.FieldQuarantineReason)
+	return u
+}
+
+// ClearQuarantineReason clears the value of the "quarantine_reason" field.
+func (u *AccountUpsert) ClearQuarantineReason() *AccountUpsert {
+	u.SetNull(account.FieldQuarantineReason)
+	return u
+}
+
 // UpdateNewValues updates the mutable fields using the new values that were set on create.
 // Using this option is equivalent to using:
 //
@@ -2047,6 +2287,118 @@ func (u *AccountUpsertOne) SetQuotaDimension(v account.QuotaDimension) *AccountU
 func (u *AccountUpsertOne) UpdateQuotaDimension() *AccountUpsertOne {
 	return u.Update(func(s *AccountUpsert) {
 		s.UpdateQuotaDimension()
+	})
+}
+
+// SetLifecycleState sets the "lifecycle_state" field.
+func (u *AccountUpsertOne) SetLifecycleState(v string) *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetLifecycleState(v)
+	})
+}
+
+// UpdateLifecycleState sets the "lifecycle_state" field to the value that was provided on create.
+func (u *AccountUpsertOne) UpdateLifecycleState() *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateLifecycleState()
+	})
+}
+
+// SetHealthScore sets the "health_score" field.
+func (u *AccountUpsertOne) SetHealthScore(v int) *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetHealthScore(v)
+	})
+}
+
+// AddHealthScore adds v to the "health_score" field.
+func (u *AccountUpsertOne) AddHealthScore(v int) *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.AddHealthScore(v)
+	})
+}
+
+// UpdateHealthScore sets the "health_score" field to the value that was provided on create.
+func (u *AccountUpsertOne) UpdateHealthScore() *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateHealthScore()
+	})
+}
+
+// SetConsecutiveFailures sets the "consecutive_failures" field.
+func (u *AccountUpsertOne) SetConsecutiveFailures(v int) *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetConsecutiveFailures(v)
+	})
+}
+
+// AddConsecutiveFailures adds v to the "consecutive_failures" field.
+func (u *AccountUpsertOne) AddConsecutiveFailures(v int) *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.AddConsecutiveFailures(v)
+	})
+}
+
+// UpdateConsecutiveFailures sets the "consecutive_failures" field to the value that was provided on create.
+func (u *AccountUpsertOne) UpdateConsecutiveFailures() *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateConsecutiveFailures()
+	})
+}
+
+// SetStateChangedAt sets the "state_changed_at" field.
+func (u *AccountUpsertOne) SetStateChangedAt(v time.Time) *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetStateChangedAt(v)
+	})
+}
+
+// UpdateStateChangedAt sets the "state_changed_at" field to the value that was provided on create.
+func (u *AccountUpsertOne) UpdateStateChangedAt() *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateStateChangedAt()
+	})
+}
+
+// SetWarmupUntil sets the "warmup_until" field.
+func (u *AccountUpsertOne) SetWarmupUntil(v time.Time) *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetWarmupUntil(v)
+	})
+}
+
+// UpdateWarmupUntil sets the "warmup_until" field to the value that was provided on create.
+func (u *AccountUpsertOne) UpdateWarmupUntil() *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateWarmupUntil()
+	})
+}
+
+// ClearWarmupUntil clears the value of the "warmup_until" field.
+func (u *AccountUpsertOne) ClearWarmupUntil() *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.ClearWarmupUntil()
+	})
+}
+
+// SetQuarantineReason sets the "quarantine_reason" field.
+func (u *AccountUpsertOne) SetQuarantineReason(v string) *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetQuarantineReason(v)
+	})
+}
+
+// UpdateQuarantineReason sets the "quarantine_reason" field to the value that was provided on create.
+func (u *AccountUpsertOne) UpdateQuarantineReason() *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateQuarantineReason()
+	})
+}
+
+// ClearQuarantineReason clears the value of the "quarantine_reason" field.
+func (u *AccountUpsertOne) ClearQuarantineReason() *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.ClearQuarantineReason()
 	})
 }
 
@@ -2832,6 +3184,118 @@ func (u *AccountUpsertBulk) SetQuotaDimension(v account.QuotaDimension) *Account
 func (u *AccountUpsertBulk) UpdateQuotaDimension() *AccountUpsertBulk {
 	return u.Update(func(s *AccountUpsert) {
 		s.UpdateQuotaDimension()
+	})
+}
+
+// SetLifecycleState sets the "lifecycle_state" field.
+func (u *AccountUpsertBulk) SetLifecycleState(v string) *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetLifecycleState(v)
+	})
+}
+
+// UpdateLifecycleState sets the "lifecycle_state" field to the value that was provided on create.
+func (u *AccountUpsertBulk) UpdateLifecycleState() *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateLifecycleState()
+	})
+}
+
+// SetHealthScore sets the "health_score" field.
+func (u *AccountUpsertBulk) SetHealthScore(v int) *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetHealthScore(v)
+	})
+}
+
+// AddHealthScore adds v to the "health_score" field.
+func (u *AccountUpsertBulk) AddHealthScore(v int) *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.AddHealthScore(v)
+	})
+}
+
+// UpdateHealthScore sets the "health_score" field to the value that was provided on create.
+func (u *AccountUpsertBulk) UpdateHealthScore() *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateHealthScore()
+	})
+}
+
+// SetConsecutiveFailures sets the "consecutive_failures" field.
+func (u *AccountUpsertBulk) SetConsecutiveFailures(v int) *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetConsecutiveFailures(v)
+	})
+}
+
+// AddConsecutiveFailures adds v to the "consecutive_failures" field.
+func (u *AccountUpsertBulk) AddConsecutiveFailures(v int) *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.AddConsecutiveFailures(v)
+	})
+}
+
+// UpdateConsecutiveFailures sets the "consecutive_failures" field to the value that was provided on create.
+func (u *AccountUpsertBulk) UpdateConsecutiveFailures() *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateConsecutiveFailures()
+	})
+}
+
+// SetStateChangedAt sets the "state_changed_at" field.
+func (u *AccountUpsertBulk) SetStateChangedAt(v time.Time) *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetStateChangedAt(v)
+	})
+}
+
+// UpdateStateChangedAt sets the "state_changed_at" field to the value that was provided on create.
+func (u *AccountUpsertBulk) UpdateStateChangedAt() *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateStateChangedAt()
+	})
+}
+
+// SetWarmupUntil sets the "warmup_until" field.
+func (u *AccountUpsertBulk) SetWarmupUntil(v time.Time) *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetWarmupUntil(v)
+	})
+}
+
+// UpdateWarmupUntil sets the "warmup_until" field to the value that was provided on create.
+func (u *AccountUpsertBulk) UpdateWarmupUntil() *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateWarmupUntil()
+	})
+}
+
+// ClearWarmupUntil clears the value of the "warmup_until" field.
+func (u *AccountUpsertBulk) ClearWarmupUntil() *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.ClearWarmupUntil()
+	})
+}
+
+// SetQuarantineReason sets the "quarantine_reason" field.
+func (u *AccountUpsertBulk) SetQuarantineReason(v string) *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetQuarantineReason(v)
+	})
+}
+
+// UpdateQuarantineReason sets the "quarantine_reason" field to the value that was provided on create.
+func (u *AccountUpsertBulk) UpdateQuarantineReason() *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateQuarantineReason()
+	})
+}
+
+// ClearQuarantineReason clears the value of the "quarantine_reason" field.
+func (u *AccountUpsertBulk) ClearQuarantineReason() *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.ClearQuarantineReason()
 	})
 }
 

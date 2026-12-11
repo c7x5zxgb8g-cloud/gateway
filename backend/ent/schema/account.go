@@ -3,6 +3,8 @@
 package schema
 
 import (
+	"time"
+
 	"github.com/Wei-Shaw/sub2api/ent/schema/mixins"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 
@@ -201,6 +203,34 @@ func (Account) Fields() []ent.Field {
 			Comment("Parent account id for a linked spark shadow (NULL = normal)."),
 		field.Enum("quota_dimension").Values("global", "spark").Default("global").
 			Comment("'global' (default) or 'spark' (shadow reads codex_bengalfox)."),
+
+		// ========== 账号生命周期状态机与健康分字段 ==========
+		field.String("lifecycle_state").
+			MaxLen(20).
+			Default(domain.LifecycleActive).
+			Comment("Account lifecycle state: warmup | active | cooldown | suspect | quarantined | dead."),
+		field.Int("health_score").
+			Default(100).
+			SchemaType(map[string]string{dialect.Postgres: "smallint"}).
+			Comment("Account health score (0-100)."),
+		field.Int("consecutive_failures").
+			Default(0).
+			SchemaType(map[string]string{dialect.Postgres: "smallint"}).
+			Comment("Consecutive upstream failure counter."),
+		field.Time("state_changed_at").
+			Default(time.Now).
+			SchemaType(map[string]string{dialect.Postgres: "timestamptz"}).
+			Comment("Timestamp of the last lifecycle_state transition."),
+		field.Time("warmup_until").
+			Optional().
+			Nillable().
+			SchemaType(map[string]string{dialect.Postgres: "timestamptz"}).
+			Comment("Warmup period end timestamp (NULL when not in warmup)."),
+		field.String("quarantine_reason").
+			Optional().
+			Nillable().
+			SchemaType(map[string]string{dialect.Postgres: "text"}).
+			Comment("Reason this account was quarantined."),
 	}
 }
 
@@ -246,6 +276,7 @@ func (Account) Indexes() []ent.Index {
 		index.Fields("overload_until"),      // 筛选过载账户
 		// 调度热路径复合索引（线上由 SQL 迁移创建部分索引，schema 仅用于模型可读性对齐）
 		index.Fields("platform", "priority"),
+		index.Fields("platform", "lifecycle_state", "schedulable"),
 		index.Fields("priority", "status"),
 		index.Fields("deleted_at"), // 软删除查询优化
 		index.Fields("parent_account_id"),

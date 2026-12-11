@@ -441,14 +441,13 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 				return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody}
 			}
 
+			s.writeAntigravityResponseHeaders(c, resp.Header, false)
 			return nil, s.writeMappedClaudeError(c, account, resp.StatusCode, resp.Header.Get("x-request-id"), respBody)
 		}
 	}
 
 	requestID := resp.Header.Get("x-request-id")
-	if requestID != "" {
-		c.Header("x-request-id", requestID)
-	}
+	s.writeAntigravityResponseHeaders(c, resp.Header, false)
 
 	var usage *ClaudeUsage
 	var firstTokenMs *int

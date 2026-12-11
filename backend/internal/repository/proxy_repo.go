@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"net/netip"
 	"sort"
 	"strings"
 	"time"
@@ -18,7 +20,10 @@ import (
 	entsql "entgo.io/ent/dialect/sql"
 )
 
-var _ service.ProxyIsolationRepository = (*proxyRepository)(nil)
+var (
+	_ service.ProxyIsolationRepository = (*proxyRepository)(nil)
+	_ service.ASNProxyQuarantineRepo   = (*proxyRepository)(nil)
+)
 
 // sqlQuerier 已替换为 sqlExecutor（定义在 group_repo.go），
 // proxyRepository 使用同一接口以支持 ExecContext。
@@ -1304,4 +1309,86 @@ func (r *proxyRepository) CountExpiringSoon(ctx context.Context, now time.Time) 
 		  AND expires_at > $2 AND expires_at <= $2 + (expiry_warn_days || ' days')::interval`,
 		[]any{service.StatusActive, now}, &c)
 	return c, err
+}
+
+// QuarantineProxiesByASNOrSubnet quarantines all non-deleted proxies matching
+// the normalized ASN and/or subnet CIDR (also matching IPv4 host prefixes when
+// subnetCIDR is a /24) and returns the affected proxy IDs.
+func (r *proxyRepository) QuarantineProxiesByASNOrSubnet(
+	ctx context.Context,
+	asn, subnetCIDR, reason string,
+	until *time.Time,
+) ([]int64, error) {
+	normASN := service.NormalizeASN(asn)
+	normSubnet := service.NormalizeSubnetCIDR(subnetCIDR, "")
+	if normASN == "" && normSubnet == "" {
+		return []int64{}, nil
+	}
+
+	exec := r.executorFromContext(ctx)
+	if exec == nil {
+		return nil, errors.New("proxy repository SQL executor not configured")
+	}
+
+	var untilArg any
+	if until != nil {
+		untilArg = *until
+	}
+
+	args := []any{
+		service.ProxyPoolRoleQuarantined,
+		strings.TrimSpace(reason),
+		untilArg,
+	}
+	matchClauses := make([]string, 0, 2)
+
+	if normASN != "" {
+		args = append(args, normASN)
+		matchClauses = append(matchClauses, fmt.Sprintf("UPPER(TRIM(COALESCE(asn, ''))) = $%d", len(args)))
+	}
+
+	if normSubnet != "" {
+		args = append(args, normSubnet)
+		subnetPlaceholder := len(args)
+		if hostPattern := ipv4Slash24HostPrefixPattern(normSubnet); hostPattern != "" {
+			args = append(args, hostPattern)
+			hostPlaceholder := len(args)
+			matchClauses = append(matchClauses, fmt.Sprintf(
+				"(TRIM(COALESCE(subnet_cidr, '')) = $%d OR host LIKE $%d)",
+				subnetPlaceholder, hostPlaceholder,
+			))
+		} else {
+			matchClauses = append(matchClauses, fmt.Sprintf("TRIM(COALESCE(subnet_cidr, '')) = $%d", subnetPlaceholder))
+		}
+	}
+
+	query := fmt.Sprintf(`
+		UPDATE proxies
+		SET pool_role = $1,
+		    quarantine_reason = $2,
+		    quarantined_until = $3,
+		    updated_at = NOW()
+		WHERE deleted_at IS NULL
+		  AND (%s)
+		RETURNING id
+	`, strings.Join(matchClauses, " OR "))
+
+	rows, err := exec.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return scanReturnedAccountIDs(rows)
+}
+
+func ipv4Slash24HostPrefixPattern(subnetCIDR string) string {
+	prefix, err := netip.ParsePrefix(strings.TrimSpace(subnetCIDR))
+	if err != nil || !prefix.IsValid() {
+		return ""
+	}
+	addr := prefix.Masked().Addr().Unmap()
+	if !addr.Is4() || prefix.Bits() != 24 {
+		return ""
+	}
+	octets := addr.As4()
+	return fmt.Sprintf("%d.%d.%d.%%", octets[0], octets[1], octets[2])
 }
