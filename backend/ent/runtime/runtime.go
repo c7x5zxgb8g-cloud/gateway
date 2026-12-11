@@ -1747,6 +1747,24 @@ func init() {
 	proxyDescExpiryWarnDays := proxyFields[10].Descriptor()
 	// proxy.DefaultExpiryWarnDays holds the default value on creation for the expiry_warn_days field.
 	proxy.DefaultExpiryWarnDays = proxyDescExpiryWarnDays.Default.(int)
+	// proxyDescAsn is the schema descriptor for asn field.
+	proxyDescAsn := proxyFields[11].Descriptor()
+	// proxy.AsnValidator is a validator for the "asn" field. It is called by the builders before save.
+	proxy.AsnValidator = proxyDescAsn.Validators[0].(func(string) error)
+	// proxyDescSubnetCidr is the schema descriptor for subnet_cidr field.
+	proxyDescSubnetCidr := proxyFields[12].Descriptor()
+	// proxy.SubnetCidrValidator is a validator for the "subnet_cidr" field. It is called by the builders before save.
+	proxy.SubnetCidrValidator = proxyDescSubnetCidr.Validators[0].(func(string) error)
+	// proxyDescPoolRole is the schema descriptor for pool_role field.
+	proxyDescPoolRole := proxyFields[13].Descriptor()
+	// proxy.DefaultPoolRole holds the default value on creation for the pool_role field.
+	proxy.DefaultPoolRole = proxyDescPoolRole.Default.(string)
+	// proxy.PoolRoleValidator is a validator for the "pool_role" field. It is called by the builders before save.
+	proxy.PoolRoleValidator = proxyDescPoolRole.Validators[0].(func(string) error)
+	// proxyDescMaxAccounts is the schema descriptor for max_accounts field.
+	proxyDescMaxAccounts := proxyFields[14].Descriptor()
+	// proxy.DefaultMaxAccounts holds the default value on creation for the max_accounts field.
+	proxy.DefaultMaxAccounts = proxyDescMaxAccounts.Default.(int)
 	redeemcodeFields := schema.RedeemCode{}.Fields()
 	_ = redeemcodeFields
 	// redeemcodeDescCode is the schema descriptor for code field.

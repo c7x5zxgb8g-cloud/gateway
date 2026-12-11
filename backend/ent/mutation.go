@@ -37633,6 +37633,13 @@ type ProxyMutation struct {
 	fallback_mode          *string
 	expiry_warn_days       *int
 	addexpiry_warn_days    *int
+	asn                    *string
+	subnet_cidr            *string
+	pool_role              *string
+	max_accounts           *int
+	addmax_accounts        *int
+	quarantined_until      *time.Time
+	quarantine_reason      *string
 	clearedFields          map[string]struct{}
 	accounts               map[int64]struct{}
 	removedaccounts        map[int64]struct{}
@@ -38354,6 +38361,294 @@ func (m *ProxyMutation) ResetExpiryWarnDays() {
 	m.addexpiry_warn_days = nil
 }
 
+// SetAsn sets the "asn" field.
+func (m *ProxyMutation) SetAsn(s string) {
+	m.asn = &s
+}
+
+// Asn returns the value of the "asn" field in the mutation.
+func (m *ProxyMutation) Asn() (r string, exists bool) {
+	v := m.asn
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldAsn returns the old "asn" field's value of the Proxy entity.
+// If the Proxy object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ProxyMutation) OldAsn(ctx context.Context) (v *string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldAsn is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldAsn requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldAsn: %w", err)
+	}
+	return oldValue.Asn, nil
+}
+
+// ClearAsn clears the value of the "asn" field.
+func (m *ProxyMutation) ClearAsn() {
+	m.asn = nil
+	m.clearedFields[proxy.FieldAsn] = struct{}{}
+}
+
+// AsnCleared returns if the "asn" field was cleared in this mutation.
+func (m *ProxyMutation) AsnCleared() bool {
+	_, ok := m.clearedFields[proxy.FieldAsn]
+	return ok
+}
+
+// ResetAsn resets all changes to the "asn" field.
+func (m *ProxyMutation) ResetAsn() {
+	m.asn = nil
+	delete(m.clearedFields, proxy.FieldAsn)
+}
+
+// SetSubnetCidr sets the "subnet_cidr" field.
+func (m *ProxyMutation) SetSubnetCidr(s string) {
+	m.subnet_cidr = &s
+}
+
+// SubnetCidr returns the value of the "subnet_cidr" field in the mutation.
+func (m *ProxyMutation) SubnetCidr() (r string, exists bool) {
+	v := m.subnet_cidr
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldSubnetCidr returns the old "subnet_cidr" field's value of the Proxy entity.
+// If the Proxy object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ProxyMutation) OldSubnetCidr(ctx context.Context) (v *string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldSubnetCidr is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldSubnetCidr requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldSubnetCidr: %w", err)
+	}
+	return oldValue.SubnetCidr, nil
+}
+
+// ClearSubnetCidr clears the value of the "subnet_cidr" field.
+func (m *ProxyMutation) ClearSubnetCidr() {
+	m.subnet_cidr = nil
+	m.clearedFields[proxy.FieldSubnetCidr] = struct{}{}
+}
+
+// SubnetCidrCleared returns if the "subnet_cidr" field was cleared in this mutation.
+func (m *ProxyMutation) SubnetCidrCleared() bool {
+	_, ok := m.clearedFields[proxy.FieldSubnetCidr]
+	return ok
+}
+
+// ResetSubnetCidr resets all changes to the "subnet_cidr" field.
+func (m *ProxyMutation) ResetSubnetCidr() {
+	m.subnet_cidr = nil
+	delete(m.clearedFields, proxy.FieldSubnetCidr)
+}
+
+// SetPoolRole sets the "pool_role" field.
+func (m *ProxyMutation) SetPoolRole(s string) {
+	m.pool_role = &s
+}
+
+// PoolRole returns the value of the "pool_role" field in the mutation.
+func (m *ProxyMutation) PoolRole() (r string, exists bool) {
+	v := m.pool_role
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldPoolRole returns the old "pool_role" field's value of the Proxy entity.
+// If the Proxy object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ProxyMutation) OldPoolRole(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldPoolRole is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldPoolRole requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldPoolRole: %w", err)
+	}
+	return oldValue.PoolRole, nil
+}
+
+// ResetPoolRole resets all changes to the "pool_role" field.
+func (m *ProxyMutation) ResetPoolRole() {
+	m.pool_role = nil
+}
+
+// SetMaxAccounts sets the "max_accounts" field.
+func (m *ProxyMutation) SetMaxAccounts(i int) {
+	m.max_accounts = &i
+	m.addmax_accounts = nil
+}
+
+// MaxAccounts returns the value of the "max_accounts" field in the mutation.
+func (m *ProxyMutation) MaxAccounts() (r int, exists bool) {
+	v := m.max_accounts
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldMaxAccounts returns the old "max_accounts" field's value of the Proxy entity.
+// If the Proxy object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ProxyMutation) OldMaxAccounts(ctx context.Context) (v int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldMaxAccounts is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldMaxAccounts requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldMaxAccounts: %w", err)
+	}
+	return oldValue.MaxAccounts, nil
+}
+
+// AddMaxAccounts adds i to the "max_accounts" field.
+func (m *ProxyMutation) AddMaxAccounts(i int) {
+	if m.addmax_accounts != nil {
+		*m.addmax_accounts += i
+	} else {
+		m.addmax_accounts = &i
+	}
+}
+
+// AddedMaxAccounts returns the value that was added to the "max_accounts" field in this mutation.
+func (m *ProxyMutation) AddedMaxAccounts() (r int, exists bool) {
+	v := m.addmax_accounts
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetMaxAccounts resets all changes to the "max_accounts" field.
+func (m *ProxyMutation) ResetMaxAccounts() {
+	m.max_accounts = nil
+	m.addmax_accounts = nil
+}
+
+// SetQuarantinedUntil sets the "quarantined_until" field.
+func (m *ProxyMutation) SetQuarantinedUntil(t time.Time) {
+	m.quarantined_until = &t
+}
+
+// QuarantinedUntil returns the value of the "quarantined_until" field in the mutation.
+func (m *ProxyMutation) QuarantinedUntil() (r time.Time, exists bool) {
+	v := m.quarantined_until
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldQuarantinedUntil returns the old "quarantined_until" field's value of the Proxy entity.
+// If the Proxy object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ProxyMutation) OldQuarantinedUntil(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldQuarantinedUntil is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldQuarantinedUntil requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldQuarantinedUntil: %w", err)
+	}
+	return oldValue.QuarantinedUntil, nil
+}
+
+// ClearQuarantinedUntil clears the value of the "quarantined_until" field.
+func (m *ProxyMutation) ClearQuarantinedUntil() {
+	m.quarantined_until = nil
+	m.clearedFields[proxy.FieldQuarantinedUntil] = struct{}{}
+}
+
+// QuarantinedUntilCleared returns if the "quarantined_until" field was cleared in this mutation.
+func (m *ProxyMutation) QuarantinedUntilCleared() bool {
+	_, ok := m.clearedFields[proxy.FieldQuarantinedUntil]
+	return ok
+}
+
+// ResetQuarantinedUntil resets all changes to the "quarantined_until" field.
+func (m *ProxyMutation) ResetQuarantinedUntil() {
+	m.quarantined_until = nil
+	delete(m.clearedFields, proxy.FieldQuarantinedUntil)
+}
+
+// SetQuarantineReason sets the "quarantine_reason" field.
+func (m *ProxyMutation) SetQuarantineReason(s string) {
+	m.quarantine_reason = &s
+}
+
+// QuarantineReason returns the value of the "quarantine_reason" field in the mutation.
+func (m *ProxyMutation) QuarantineReason() (r string, exists bool) {
+	v := m.quarantine_reason
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldQuarantineReason returns the old "quarantine_reason" field's value of the Proxy entity.
+// If the Proxy object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ProxyMutation) OldQuarantineReason(ctx context.Context) (v *string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldQuarantineReason is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldQuarantineReason requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldQuarantineReason: %w", err)
+	}
+	return oldValue.QuarantineReason, nil
+}
+
+// ClearQuarantineReason clears the value of the "quarantine_reason" field.
+func (m *ProxyMutation) ClearQuarantineReason() {
+	m.quarantine_reason = nil
+	m.clearedFields[proxy.FieldQuarantineReason] = struct{}{}
+}
+
+// QuarantineReasonCleared returns if the "quarantine_reason" field was cleared in this mutation.
+func (m *ProxyMutation) QuarantineReasonCleared() bool {
+	_, ok := m.clearedFields[proxy.FieldQuarantineReason]
+	return ok
+}
+
+// ResetQuarantineReason resets all changes to the "quarantine_reason" field.
+func (m *ProxyMutation) ResetQuarantineReason() {
+	m.quarantine_reason = nil
+	delete(m.clearedFields, proxy.FieldQuarantineReason)
+}
+
 // AddAccountIDs adds the "accounts" edge to the Account entity by ids.
 func (m *ProxyMutation) AddAccountIDs(ids ...int64) {
 	if m.accounts == nil {
@@ -38523,7 +38818,7 @@ func (m *ProxyMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *ProxyMutation) Fields() []string {
-	fields := make([]string, 0, 14)
+	fields := make([]string, 0, 20)
 	if m.created_at != nil {
 		fields = append(fields, proxy.FieldCreatedAt)
 	}
@@ -38566,6 +38861,24 @@ func (m *ProxyMutation) Fields() []string {
 	if m.expiry_warn_days != nil {
 		fields = append(fields, proxy.FieldExpiryWarnDays)
 	}
+	if m.asn != nil {
+		fields = append(fields, proxy.FieldAsn)
+	}
+	if m.subnet_cidr != nil {
+		fields = append(fields, proxy.FieldSubnetCidr)
+	}
+	if m.pool_role != nil {
+		fields = append(fields, proxy.FieldPoolRole)
+	}
+	if m.max_accounts != nil {
+		fields = append(fields, proxy.FieldMaxAccounts)
+	}
+	if m.quarantined_until != nil {
+		fields = append(fields, proxy.FieldQuarantinedUntil)
+	}
+	if m.quarantine_reason != nil {
+		fields = append(fields, proxy.FieldQuarantineReason)
+	}
 	return fields
 }
 
@@ -38602,6 +38915,18 @@ func (m *ProxyMutation) Field(name string) (ent.Value, bool) {
 		return m.BackupProxyID()
 	case proxy.FieldExpiryWarnDays:
 		return m.ExpiryWarnDays()
+	case proxy.FieldAsn:
+		return m.Asn()
+	case proxy.FieldSubnetCidr:
+		return m.SubnetCidr()
+	case proxy.FieldPoolRole:
+		return m.PoolRole()
+	case proxy.FieldMaxAccounts:
+		return m.MaxAccounts()
+	case proxy.FieldQuarantinedUntil:
+		return m.QuarantinedUntil()
+	case proxy.FieldQuarantineReason:
+		return m.QuarantineReason()
 	}
 	return nil, false
 }
@@ -38639,6 +38964,18 @@ func (m *ProxyMutation) OldField(ctx context.Context, name string) (ent.Value, e
 		return m.OldBackupProxyID(ctx)
 	case proxy.FieldExpiryWarnDays:
 		return m.OldExpiryWarnDays(ctx)
+	case proxy.FieldAsn:
+		return m.OldAsn(ctx)
+	case proxy.FieldSubnetCidr:
+		return m.OldSubnetCidr(ctx)
+	case proxy.FieldPoolRole:
+		return m.OldPoolRole(ctx)
+	case proxy.FieldMaxAccounts:
+		return m.OldMaxAccounts(ctx)
+	case proxy.FieldQuarantinedUntil:
+		return m.OldQuarantinedUntil(ctx)
+	case proxy.FieldQuarantineReason:
+		return m.OldQuarantineReason(ctx)
 	}
 	return nil, fmt.Errorf("unknown Proxy field %s", name)
 }
@@ -38746,6 +39083,48 @@ func (m *ProxyMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetExpiryWarnDays(v)
 		return nil
+	case proxy.FieldAsn:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetAsn(v)
+		return nil
+	case proxy.FieldSubnetCidr:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetSubnetCidr(v)
+		return nil
+	case proxy.FieldPoolRole:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetPoolRole(v)
+		return nil
+	case proxy.FieldMaxAccounts:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetMaxAccounts(v)
+		return nil
+	case proxy.FieldQuarantinedUntil:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetQuarantinedUntil(v)
+		return nil
+	case proxy.FieldQuarantineReason:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetQuarantineReason(v)
+		return nil
 	}
 	return fmt.Errorf("unknown Proxy field %s", name)
 }
@@ -38760,6 +39139,9 @@ func (m *ProxyMutation) AddedFields() []string {
 	if m.addexpiry_warn_days != nil {
 		fields = append(fields, proxy.FieldExpiryWarnDays)
 	}
+	if m.addmax_accounts != nil {
+		fields = append(fields, proxy.FieldMaxAccounts)
+	}
 	return fields
 }
 
@@ -38772,6 +39154,8 @@ func (m *ProxyMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedPort()
 	case proxy.FieldExpiryWarnDays:
 		return m.AddedExpiryWarnDays()
+	case proxy.FieldMaxAccounts:
+		return m.AddedMaxAccounts()
 	}
 	return nil, false
 }
@@ -38795,6 +39179,13 @@ func (m *ProxyMutation) AddField(name string, value ent.Value) error {
 		}
 		m.AddExpiryWarnDays(v)
 		return nil
+	case proxy.FieldMaxAccounts:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddMaxAccounts(v)
+		return nil
 	}
 	return fmt.Errorf("unknown Proxy numeric field %s", name)
 }
@@ -38817,6 +39208,18 @@ func (m *ProxyMutation) ClearedFields() []string {
 	}
 	if m.FieldCleared(proxy.FieldBackupProxyID) {
 		fields = append(fields, proxy.FieldBackupProxyID)
+	}
+	if m.FieldCleared(proxy.FieldAsn) {
+		fields = append(fields, proxy.FieldAsn)
+	}
+	if m.FieldCleared(proxy.FieldSubnetCidr) {
+		fields = append(fields, proxy.FieldSubnetCidr)
+	}
+	if m.FieldCleared(proxy.FieldQuarantinedUntil) {
+		fields = append(fields, proxy.FieldQuarantinedUntil)
+	}
+	if m.FieldCleared(proxy.FieldQuarantineReason) {
+		fields = append(fields, proxy.FieldQuarantineReason)
 	}
 	return fields
 }
@@ -38846,6 +39249,18 @@ func (m *ProxyMutation) ClearField(name string) error {
 		return nil
 	case proxy.FieldBackupProxyID:
 		m.ClearBackupProxyID()
+		return nil
+	case proxy.FieldAsn:
+		m.ClearAsn()
+		return nil
+	case proxy.FieldSubnetCidr:
+		m.ClearSubnetCidr()
+		return nil
+	case proxy.FieldQuarantinedUntil:
+		m.ClearQuarantinedUntil()
+		return nil
+	case proxy.FieldQuarantineReason:
+		m.ClearQuarantineReason()
 		return nil
 	}
 	return fmt.Errorf("unknown Proxy nullable field %s", name)
@@ -38896,6 +39311,24 @@ func (m *ProxyMutation) ResetField(name string) error {
 		return nil
 	case proxy.FieldExpiryWarnDays:
 		m.ResetExpiryWarnDays()
+		return nil
+	case proxy.FieldAsn:
+		m.ResetAsn()
+		return nil
+	case proxy.FieldSubnetCidr:
+		m.ResetSubnetCidr()
+		return nil
+	case proxy.FieldPoolRole:
+		m.ResetPoolRole()
+		return nil
+	case proxy.FieldMaxAccounts:
+		m.ResetMaxAccounts()
+		return nil
+	case proxy.FieldQuarantinedUntil:
+		m.ResetQuarantinedUntil()
+		return nil
+	case proxy.FieldQuarantineReason:
+		m.ResetQuarantineReason()
 		return nil
 	}
 	return fmt.Errorf("unknown Proxy field %s", name)

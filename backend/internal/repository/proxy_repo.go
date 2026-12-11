@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -12,9 +13,12 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 
 	entsql "entgo.io/ent/dialect/sql"
 )
+
+var _ service.ProxyIsolationRepository = (*proxyRepository)(nil)
 
 // sqlQuerier 已替换为 sqlExecutor（定义在 group_repo.go），
 // proxyRepository 使用同一接口以支持 ExecContext。
@@ -34,6 +38,8 @@ func newProxyRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor) *proxyRep
 }
 
 func (r *proxyRepository) Create(ctx context.Context, proxyIn *service.Proxy) error {
+	poolRole := normalizeProxyPoolRole(proxyIn.PoolRole)
+	maxAccounts := normalizeProxyMaxAccounts(proxyIn.MaxAccounts)
 	builder := r.client.Proxy.Create().
 		SetName(proxyIn.Name).
 		SetProtocol(proxyIn.Protocol).
@@ -41,7 +47,9 @@ func (r *proxyRepository) Create(ctx context.Context, proxyIn *service.Proxy) er
 		SetPort(proxyIn.Port).
 		SetStatus(proxyIn.Status).
 		SetFallbackMode(proxyIn.FallbackMode).
-		SetExpiryWarnDays(proxyIn.ExpiryWarnDays)
+		SetExpiryWarnDays(proxyIn.ExpiryWarnDays).
+		SetPoolRole(poolRole).
+		SetMaxAccounts(maxAccounts)
 	if proxyIn.Username != "" {
 		builder.SetUsername(proxyIn.Username)
 	}
@@ -53,6 +61,18 @@ func (r *proxyRepository) Create(ctx context.Context, proxyIn *service.Proxy) er
 	}
 	if proxyIn.BackupProxyID != nil {
 		builder.SetBackupProxyID(*proxyIn.BackupProxyID)
+	}
+	if asn := strings.TrimSpace(proxyIn.ASN); asn != "" {
+		builder.SetAsn(asn)
+	}
+	if subnet := strings.TrimSpace(proxyIn.SubnetCIDR); subnet != "" {
+		builder.SetSubnetCidr(subnet)
+	}
+	if proxyIn.QuarantinedUntil != nil {
+		builder.SetQuarantinedUntil(*proxyIn.QuarantinedUntil)
+	}
+	if reason := strings.TrimSpace(proxyIn.QuarantineReason); reason != "" {
+		builder.SetQuarantineReason(reason)
 	}
 
 	created, err := builder.Save(ctx)
@@ -148,6 +168,8 @@ func updateProxyAndInvalidateProbeSnapshots(ctx context.Context, client *dbent.C
 	if err != nil {
 		return nil, err
 	}
+	poolRole := normalizeProxyPoolRole(proxyIn.PoolRole)
+	maxAccounts := normalizeProxyMaxAccounts(proxyIn.MaxAccounts)
 	builder := client.Proxy.UpdateOneID(proxyIn.ID).
 		SetName(proxyIn.Name).
 		SetProtocol(proxyIn.Protocol).
@@ -155,7 +177,9 @@ func updateProxyAndInvalidateProbeSnapshots(ctx context.Context, client *dbent.C
 		SetPort(proxyIn.Port).
 		SetStatus(proxyIn.Status).
 		SetFallbackMode(proxyIn.FallbackMode).
-		SetExpiryWarnDays(proxyIn.ExpiryWarnDays)
+		SetExpiryWarnDays(proxyIn.ExpiryWarnDays).
+		SetPoolRole(poolRole).
+		SetMaxAccounts(maxAccounts)
 	if proxyIn.Username != "" {
 		builder.SetUsername(proxyIn.Username)
 	} else {
@@ -175,6 +199,26 @@ func updateProxyAndInvalidateProbeSnapshots(ctx context.Context, client *dbent.C
 		builder.SetBackupProxyID(*proxyIn.BackupProxyID)
 	} else {
 		builder.ClearBackupProxyID()
+	}
+	if asn := strings.TrimSpace(proxyIn.ASN); asn != "" {
+		builder.SetAsn(asn)
+	} else {
+		builder.ClearAsn()
+	}
+	if subnet := strings.TrimSpace(proxyIn.SubnetCIDR); subnet != "" {
+		builder.SetSubnetCidr(subnet)
+	} else {
+		builder.ClearSubnetCidr()
+	}
+	if proxyIn.QuarantinedUntil != nil {
+		builder.SetQuarantinedUntil(*proxyIn.QuarantinedUntil)
+	} else {
+		builder.ClearQuarantinedUntil()
+	}
+	if reason := strings.TrimSpace(proxyIn.QuarantineReason); reason != "" {
+		builder.SetQuarantineReason(reason)
+	} else {
+		builder.ClearQuarantineReason()
 	}
 
 	updated, err := builder.Save(ctx)
@@ -583,29 +627,315 @@ func (r *proxyRepository) ListActiveWithAccountCount(ctx context.Context) ([]ser
 	return result, nil
 }
 
+func normalizeProxyPoolRole(role string) string {
+	trimmed := strings.TrimSpace(role)
+	if trimmed == "" {
+		return service.ProxyPoolRoleActive
+	}
+	return trimmed
+}
+
+func normalizeProxyMaxAccounts(maxAccounts int) int {
+	if maxAccounts <= 0 {
+		return 1
+	}
+	return maxAccounts
+}
+
+func (r *proxyRepository) executorFromContext(ctx context.Context) sqlExecutor {
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		return tx
+	}
+	return r.sql
+}
+
+// EnsureProxyCapacity enforces proxy availability and max_accounts (default 1)
+// capacity for 1:1 static proxy isolation. When called inside a transaction,
+// the proxy row is locked with FOR UPDATE to serialize concurrent bindings.
+func (r *proxyRepository) EnsureProxyCapacity(ctx context.Context, proxyID int64, excludeAccountID int64) error {
+	if proxyID <= 0 {
+		return service.ErrProxyRequiredOrUnavailable
+	}
+	exec := r.executorFromContext(ctx)
+
+	var (
+		status           string
+		poolRole         string
+		maxAccounts      int
+		expiresAt        sql.NullTime
+		quarantinedUntil sql.NullTime
+	)
+	err := scanSingleRow(ctx, exec, `
+		SELECT status, pool_role, max_accounts, expires_at, quarantined_until
+		FROM proxies
+		WHERE id = $1 AND deleted_at IS NULL
+		FOR UPDATE
+	`, []any{proxyID}, &status, &poolRole, &maxAccounts, &expiresAt, &quarantinedUntil)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return service.ErrProxyNotFound
+		}
+		return err
+	}
+
+	now := time.Now()
+	p := service.Proxy{
+		ID:          proxyID,
+		Status:      status,
+		PoolRole:    normalizeProxyPoolRole(poolRole),
+		MaxAccounts: normalizeProxyMaxAccounts(maxAccounts),
+	}
+	if expiresAt.Valid {
+		t := expiresAt.Time
+		p.ExpiresAt = &t
+	}
+	if quarantinedUntil.Valid {
+		t := quarantinedUntil.Time
+		p.QuarantinedUntil = &t
+	}
+	if !p.IsActive() || p.IsExpired(now) || p.IsQuarantined(now) {
+		return service.ErrProxyRequiredOrUnavailable
+	}
+
+	var boundCount int64
+	if err := scanSingleRow(ctx, exec, `
+		SELECT COUNT(*)
+		FROM accounts
+		WHERE proxy_id = $1
+		  AND deleted_at IS NULL
+		  AND ($2 <= 0 OR id <> $2)
+	`, []any{proxyID, excludeAccountID}, &boundCount); err != nil {
+		return err
+	}
+
+	if boundCount >= int64(p.EffectiveMaxAccounts()) {
+		return service.ErrProxyAccountCapacityExceeded
+	}
+	return nil
+}
+
+// ClaimStandbyCleanProxy atomically claims a never-bound standby_clean proxy
+// using PostgreSQL FOR UPDATE SKIP LOCKED and transitions its pool_role to active.
+func (r *proxyRepository) ClaimStandbyCleanProxy(ctx context.Context, regionHint string, accountID int64) (*service.Proxy, error) {
+	now := time.Now()
+	if contextTx := dbent.TxFromContext(ctx); contextTx != nil {
+		return r.claimStandbyCleanProxyOnExec(ctx, contextTx, now, regionHint, accountID)
+	}
+
+	tx, txErr := r.client.Tx(ctx)
+	if txErr != nil {
+		if txErr != dbent.ErrTxStarted {
+			return nil, txErr
+		}
+		return r.claimStandbyCleanProxyOnExec(ctx, r.sql, now, regionHint, accountID)
+	}
+
+	claimed, err := r.claimStandbyCleanProxyOnExec(ctx, tx, now, regionHint, accountID)
+	if err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return nil, commitErr
+	}
+	return claimed, nil
+}
+
+func (r *proxyRepository) claimStandbyCleanProxyOnExec(
+	ctx context.Context,
+	exec sqlExecutor,
+	now time.Time,
+	regionHint string,
+	accountID int64,
+) (*service.Proxy, error) {
+	trimmedRegion := strings.TrimSpace(regionHint)
+	regionPattern := ""
+	if trimmedRegion != "" {
+		regionPattern = "%" + trimmedRegion + "%"
+	}
+
+	rows, err := exec.QueryContext(ctx, `
+		SELECT id, created_at, updated_at, name, protocol, host, port,
+		       COALESCE(username, ''), COALESCE(password, ''), status,
+		       expires_at, fallback_mode, backup_proxy_id, expiry_warn_days,
+		       COALESCE(asn, ''), COALESCE(subnet_cidr, ''), pool_role,
+		       max_accounts, quarantined_until, COALESCE(quarantine_reason, '')
+		FROM proxies
+		WHERE pool_role = $1
+		  AND status = $2
+		  AND deleted_at IS NULL
+		  AND (expires_at IS NULL OR expires_at > $3)
+		  AND (quarantined_until IS NULL OR quarantined_until <= $3)
+		  AND id NOT IN (SELECT DISTINCT proxy_id FROM accounts WHERE proxy_id IS NOT NULL)
+		ORDER BY
+		  CASE
+		    WHEN $4 <> '' AND (name ILIKE $5 OR COALESCE(asn, '') ILIKE $5 OR COALESCE(subnet_cidr, '') ILIKE $5) THEN 0
+		    ELSE 1
+		  END,
+		  id ASC
+		LIMIT 1
+		FOR UPDATE SKIP LOCKED
+	`, service.ProxyPoolRoleStandbyClean, service.StatusActive, now, trimmedRegion, regionPattern)
+	if err != nil {
+		return nil, err
+	}
+	claimed, found, scanErr := scanSingleProxyRow(rows)
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	if !found {
+		return nil, service.ErrProxyRequiredOrUnavailable
+	}
+
+	return activateClaimedStandbyProxyOnExec(ctx, exec, claimed, accountID)
+}
+
+func (r *proxyRepository) tryClaimSpecificStandbyProxyOnExec(
+	ctx context.Context,
+	exec sqlExecutor,
+	now time.Time,
+	proxyID int64,
+	accountID int64,
+) (*service.Proxy, error) {
+	rows, err := exec.QueryContext(ctx, `
+		SELECT id, created_at, updated_at, name, protocol, host, port,
+		       COALESCE(username, ''), COALESCE(password, ''), status,
+		       expires_at, fallback_mode, backup_proxy_id, expiry_warn_days,
+		       COALESCE(asn, ''), COALESCE(subnet_cidr, ''), pool_role,
+		       max_accounts, quarantined_until, COALESCE(quarantine_reason, '')
+		FROM proxies
+		WHERE id = $1
+		  AND pool_role = $2
+		  AND status = $3
+		  AND deleted_at IS NULL
+		  AND (expires_at IS NULL OR expires_at > $4)
+		  AND (quarantined_until IS NULL OR quarantined_until <= $4)
+		  AND id NOT IN (SELECT DISTINCT proxy_id FROM accounts WHERE proxy_id IS NOT NULL)
+		LIMIT 1
+		FOR UPDATE SKIP LOCKED
+	`, proxyID, service.ProxyPoolRoleStandbyClean, service.StatusActive, now)
+	if err != nil {
+		return nil, err
+	}
+	claimed, found, scanErr := scanSingleProxyRow(rows)
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	if !found {
+		return nil, service.ErrProxyRequiredOrUnavailable
+	}
+
+	return activateClaimedStandbyProxyOnExec(ctx, exec, claimed, accountID)
+}
+
+func activateClaimedStandbyProxyOnExec(
+	ctx context.Context,
+	exec sqlExecutor,
+	claimed *service.Proxy,
+	accountID int64,
+) (*service.Proxy, error) {
+	res, err := exec.ExecContext(ctx, `
+		UPDATE proxies
+		SET pool_role = $1, updated_at = NOW()
+		WHERE id = $2 AND pool_role = $3 AND deleted_at IS NULL
+	`, service.ProxyPoolRoleActive, claimed.ID, service.ProxyPoolRoleStandbyClean)
+	if err != nil {
+		return nil, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if affected == 0 {
+		return nil, service.ErrProxyRequiredOrUnavailable
+	}
+
+	claimed.PoolRole = service.ProxyPoolRoleActive
+	if accountID > 0 {
+		logger.LegacyPrintf("repository.proxy", "[ProxyPool] claimed standby_clean proxy %d for account %d", claimed.ID, accountID)
+	}
+	return claimed, nil
+}
+
+func scanSingleProxyRow(rows *sql.Rows) (*service.Proxy, bool, error) {
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+
+	var (
+		p                service.Proxy
+		expiresAt        sql.NullTime
+		backupProxyID    sql.NullInt64
+		quarantinedUntil sql.NullTime
+	)
+	if err := rows.Scan(
+		&p.ID, &p.CreatedAt, &p.UpdatedAt, &p.Name, &p.Protocol, &p.Host, &p.Port,
+		&p.Username, &p.Password, &p.Status,
+		&expiresAt, &p.FallbackMode, &backupProxyID, &p.ExpiryWarnDays,
+		&p.ASN, &p.SubnetCIDR, &p.PoolRole,
+		&p.MaxAccounts, &quarantinedUntil, &p.QuarantineReason,
+	); err != nil {
+		return nil, false, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	if expiresAt.Valid {
+		t := expiresAt.Time
+		p.ExpiresAt = &t
+	}
+	if backupProxyID.Valid {
+		id := backupProxyID.Int64
+		p.BackupProxyID = &id
+	}
+	if quarantinedUntil.Valid {
+		t := quarantinedUntil.Time
+		p.QuarantinedUntil = &t
+	}
+	p.PoolRole = normalizeProxyPoolRole(p.PoolRole)
+	p.MaxAccounts = normalizeProxyMaxAccounts(p.MaxAccounts)
+	return &p, true, nil
+}
+
 func proxyEntityToService(m *dbent.Proxy) *service.Proxy {
 	if m == nil {
 		return nil
 	}
 	out := &service.Proxy{
-		ID:             m.ID,
-		Name:           m.Name,
-		Protocol:       m.Protocol,
-		Host:           m.Host,
-		Port:           m.Port,
-		Status:         m.Status,
-		CreatedAt:      m.CreatedAt,
-		UpdatedAt:      m.UpdatedAt,
-		ExpiresAt:      m.ExpiresAt,
-		FallbackMode:   m.FallbackMode,
-		BackupProxyID:  m.BackupProxyID,
-		ExpiryWarnDays: m.ExpiryWarnDays,
+		ID:               m.ID,
+		Name:             m.Name,
+		Protocol:         m.Protocol,
+		Host:             m.Host,
+		Port:             m.Port,
+		Status:           m.Status,
+		CreatedAt:        m.CreatedAt,
+		UpdatedAt:        m.UpdatedAt,
+		ExpiresAt:        m.ExpiresAt,
+		FallbackMode:     m.FallbackMode,
+		BackupProxyID:    m.BackupProxyID,
+		ExpiryWarnDays:   m.ExpiryWarnDays,
+		PoolRole:         normalizeProxyPoolRole(m.PoolRole),
+		MaxAccounts:      normalizeProxyMaxAccounts(m.MaxAccounts),
+		QuarantinedUntil: m.QuarantinedUntil,
 	}
 	if m.Username != nil {
 		out.Username = *m.Username
 	}
 	if m.Password != nil {
 		out.Password = *m.Password
+	}
+	if m.Asn != nil {
+		out.ASN = *m.Asn
+	}
+	if m.SubnetCidr != nil {
+		out.SubnetCIDR = *m.SubnetCidr
+	}
+	if m.QuarantineReason != nil {
+		out.QuarantineReason = *m.QuarantineReason
 	}
 	return out
 }
@@ -617,6 +947,8 @@ func applyProxyEntityToService(dst *service.Proxy, src *dbent.Proxy) {
 	dst.ID = src.ID
 	dst.CreatedAt = src.CreatedAt
 	dst.UpdatedAt = src.UpdatedAt
+	dst.PoolRole = normalizeProxyPoolRole(src.PoolRole)
+	dst.MaxAccounts = normalizeProxyMaxAccounts(src.MaxAccounts)
 }
 
 // ListAllForFallback 返回所有代理（含过期/非活跃），供改投逻辑使用。
@@ -725,7 +1057,15 @@ func (r *proxyRepository) sweepOneExpiredProxy(ctx context.Context, snapshot ser
 	return accountIDs, nil
 }
 
+type expiredProxyBoundAccount struct {
+	id       int64
+	platform string
+	accType  string
+}
+
 // sweepOneExpiredProxyOnExec 在给定的 sqlExecutor 上执行：标记 expired + 改投账号。
+// 对严格隔离平台（Antigravity / Gemini OAuth），严禁直连兜底或借用共享备用代理：
+// 仅允许原子认领从未绑定过账号的 standby_clean 代理，否则将账号标记为不可调度（proxy_down）。
 func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec sqlExecutor, snapshot service.Proxy, now time.Time, target *int64, change bool) ([]int64, error) {
 	proxyID := snapshot.ID
 	// The UPDATE locks the row and rechecks its predicates after concurrent writes.
@@ -748,17 +1088,124 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
 	if changed == 0 {
 		return nil, nil
 	}
-	if !change {
-		accountIDs, err := invalidateProxyProbeSnapshots(ctx, exec, proxyID)
+
+	boundAccounts, err := listBoundAccountsForExpiredProxyOnExec(ctx, exec, proxyID)
+	if err != nil {
+		return nil, err
+	}
+	if len(boundAccounts) == 0 {
+		return nil, nil
+	}
+
+	standardAccountIDs := make([]int64, 0, len(boundAccounts))
+	strictAccounts := make([]expiredProxyBoundAccount, 0)
+	for _, acc := range boundAccounts {
+		if service.IsStrictProxyAccount(acc.platform, acc.accType) {
+			strictAccounts = append(strictAccounts, acc)
+		} else {
+			standardAccountIDs = append(standardAccountIDs, acc.id)
+		}
+	}
+
+	changedAccountIDs := make([]int64, 0, len(boundAccounts))
+
+	if len(standardAccountIDs) > 0 {
+		if !change {
+			probeAccountIDs, err := invalidateProxyProbeSnapshots(ctx, exec, proxyID)
+			if err != nil {
+				return nil, err
+			}
+			if err := enqueueProxyProbeAccountChanges(ctx, exec, probeAccountIDs); err != nil {
+				return nil, err
+			}
+		} else {
+			updatedStandardIDs, err := updateStandardAccountsOnExpiredProxy(ctx, exec, proxyID, standardAccountIDs, target)
+			if err != nil {
+				return nil, err
+			}
+			changedAccountIDs = append(changedAccountIDs, updatedStandardIDs...)
+		}
+	}
+
+	for _, acc := range strictAccounts {
+		if snapshot.FallbackMode == service.FallbackModeDirect {
+			logger.LegacyPrintf("repository.proxy", "[ProxyExpiry] direct fallback forbidden for strict platform %s account %d (expired proxy %d); attempting standby_clean claim", acc.platform, acc.id, proxyID)
+		}
+
+		var (
+			claimed  *service.Proxy
+			claimErr error
+		)
+		if snapshot.FallbackMode == service.FallbackModeProxy && target != nil {
+			claimed, claimErr = r.tryClaimSpecificStandbyProxyOnExec(ctx, exec, now, *target, acc.id)
+			if claimErr != nil && !errors.Is(claimErr, service.ErrProxyRequiredOrUnavailable) {
+				return nil, claimErr
+			}
+			if claimErr != nil {
+				logger.LegacyPrintf("repository.proxy", "[ProxyExpiry] backup proxy %d ineligible for strict platform %s account %d (not unused standby_clean); claiming pool standby", *target, acc.platform, acc.id)
+			}
+		}
+		if claimed == nil {
+			claimed, claimErr = r.claimStandbyCleanProxyOnExec(ctx, exec, now, "", acc.id)
+			if claimErr != nil && !errors.Is(claimErr, service.ErrProxyRequiredOrUnavailable) {
+				return nil, claimErr
+			}
+		}
+
+		if claimed != nil {
+			reboundIDs, err := rebindStrictAccountToStandbyProxy(ctx, exec, acc.id, proxyID, claimed.ID)
+			if err != nil {
+				return nil, err
+			}
+			changedAccountIDs = append(changedAccountIDs, reboundIDs...)
+			continue
+		}
+
+		quarantinedIDs, err := markStrictAccountProxyDown(ctx, exec, acc.id, proxyID)
 		if err != nil {
 			return nil, err
 		}
-		if err := enqueueProxyProbeAccountChanges(ctx, exec, accountIDs); err != nil {
+		logger.LegacyPrintf("repository.proxy", "[ProxyExpiry] no standby_clean proxy available for strict platform %s account %d (expired proxy %d); marked unschedulable (proxy_down)", acc.platform, acc.id, proxyID)
+		changedAccountIDs = append(changedAccountIDs, quarantinedIDs...)
+	}
+
+	return changedAccountIDs, nil
+}
+
+func listBoundAccountsForExpiredProxyOnExec(ctx context.Context, exec sqlExecutor, proxyID int64) ([]expiredProxyBoundAccount, error) {
+	rows, err := exec.QueryContext(ctx, `
+		SELECT id, platform, type
+		FROM accounts
+		WHERE proxy_id = $1 AND deleted_at IS NULL
+		ORDER BY id ASC
+		FOR UPDATE`, proxyID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]expiredProxyBoundAccount, 0)
+	for rows.Next() {
+		var acc expiredProxyBoundAccount
+		if err := rows.Scan(&acc.id, &acc.platform, &acc.accType); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		return nil, nil
+		out = append(out, acc)
 	}
-	var rows *sql.Rows
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func updateStandardAccountsOnExpiredProxy(ctx context.Context, exec sqlExecutor, proxyID int64, accountIDs []int64, target *int64) ([]int64, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
 	// Match the current proxy even after an earlier fallback. Keep the first
 	// origin so manual revert still restores the originally assigned proxy.
 	if target == nil {
@@ -770,8 +1217,8 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
 					ELSE extra
 				END,
 				updated_at=NOW()
-			WHERE proxy_id=$1 AND deleted_at IS NULL
-			RETURNING id`, proxyID)
+			WHERE proxy_id=$1 AND id = ANY($2) AND deleted_at IS NULL
+			RETURNING id`, proxyID, pq.Array(accountIDs))
 	} else {
 		rows, err = exec.QueryContext(ctx, `
 			UPDATE accounts SET proxy_id=$2, proxy_fallback_origin_id=COALESCE(proxy_fallback_origin_id,$1),
@@ -781,13 +1228,46 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
 					ELSE extra
 				END,
 				updated_at=NOW()
-			WHERE proxy_id=$1 AND deleted_at IS NULL
-			RETURNING id`, proxyID, *target)
+			WHERE proxy_id=$1 AND id = ANY($3) AND deleted_at IS NULL
+			RETURNING id`, proxyID, *target, pq.Array(accountIDs))
 	}
 	if err != nil {
 		return nil, err
 	}
+	return scanReturnedAccountIDs(rows)
+}
 
+func rebindStrictAccountToStandbyProxy(ctx context.Context, exec sqlExecutor, accountID, expiredProxyID, standbyProxyID int64) ([]int64, error) {
+	rows, err := exec.QueryContext(ctx, `
+		UPDATE accounts
+		SET proxy_id = $1,
+		    proxy_fallback_origin_id = COALESCE(proxy_fallback_origin_id, $2),
+		    updated_at = NOW()
+		WHERE id = $3 AND proxy_id = $2 AND deleted_at IS NULL
+		RETURNING id`, standbyProxyID, expiredProxyID, accountID)
+	if err != nil {
+		return nil, err
+	}
+	return scanReturnedAccountIDs(rows)
+}
+
+func markStrictAccountProxyDown(ctx context.Context, exec sqlExecutor, accountID, expiredProxyID int64) ([]int64, error) {
+	const proxyDownMessage = "proxy_down: assigned proxy expired and no standby_clean proxy available"
+	rows, err := exec.QueryContext(ctx, `
+		UPDATE accounts
+		SET schedulable = FALSE,
+		    temp_unschedulable_reason = $1,
+		    error_message = $2,
+		    updated_at = NOW()
+		WHERE id = $3 AND proxy_id = $4 AND deleted_at IS NULL
+		RETURNING id`, service.ProxyDownUnschedulableReason, proxyDownMessage, accountID, expiredProxyID)
+	if err != nil {
+		return nil, err
+	}
+	return scanReturnedAccountIDs(rows)
+}
+
+func scanReturnedAccountIDs(rows *sql.Rows) ([]int64, error) {
 	// 必须在提交子事务前读完并关闭 RETURNING 结果集，否则连接仍可能处于 busy 状态。
 	accountIDs := make([]int64, 0)
 	for rows.Next() {

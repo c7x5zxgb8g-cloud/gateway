@@ -8,8 +8,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-
-	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
 )
 
 // quotaSummaryBodyLimit bounds the retrieveUserQuotaSummary response (a few hundred bytes today).
@@ -71,8 +69,8 @@ func (c *Client) RetrieveUserQuotaSummaryFromURL(ctx context.Context, baseURL, a
 }
 
 func (c *Client) retrieveUserQuotaSummary(ctx context.Context, baseURL, accessToken, projectID string) (*QuotaSummaryResponse, int, error) {
-	if c == nil || c.httpClient == nil {
-		return nil, 0, errors.New("antigravity client is not configured")
+	if c.activeDoer() == nil {
+		return nil, 0, ErrClientNotConfigured
 	}
 	bodyBytes, err := json.Marshal(FetchAvailableModelsRequest{Project: projectID})
 	if err != nil {
@@ -86,7 +84,7 @@ func (c *Client) retrieveUserQuotaSummary(ctx context.Context, baseURL, accessTo
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
 
-	resp, err := servertiming.Do(c.httpClient, req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("retrieveUserQuotaSummary request failed: %w", err)
 	}

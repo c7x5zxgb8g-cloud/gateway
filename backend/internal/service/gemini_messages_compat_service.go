@@ -79,9 +79,41 @@ type GeminiMessagesCompatService struct {
 	rateLimitService          *RateLimitService
 	httpUpstream              HTTPUpstream
 	antigravityGatewayService *AntigravityGatewayService
+	tlsFPProfileService       *TLSFingerprintProfileService
 	cfg                       *config.Config
 	responseHeaderFilter      *responseheaders.CompiledHeaderFilter
 	localResponsesState       geminiResponsesLocalStateStore
+}
+
+// SetTLSFingerprintProfileService 注入 TLS 指纹模板服务（用于 DoWithTLS 账号级指纹解析）
+func (s *GeminiMessagesCompatService) SetTLSFingerprintProfileService(svc *TLSFingerprintProfileService) {
+	s.tlsFPProfileService = svc
+}
+
+func (s *GeminiMessagesCompatService) doGeminiUpstream(
+	req *http.Request,
+	account *Account,
+	proxyURL string,
+	caller string,
+) (*http.Response, error) {
+	if s == nil || s.httpUpstream == nil {
+		return nil, errors.New("http upstream not configured")
+	}
+	platform := PlatformGemini
+	accountType := ""
+	var accountID int64
+	var concurrency int
+	if account != nil {
+		if account.Platform != "" {
+			platform = account.Platform
+		}
+		accountType = account.Type
+		accountID = account.ID
+		concurrency = account.Concurrency
+	}
+	req = prepareStrictEgressRequest(req, s.cfg, platform, accountType, caller)
+	profile := resolveStrictEgressTLSProfile(s.tlsFPProfileService, account)
+	return s.httpUpstream.DoWithTLS(req, proxyURL, accountID, concurrency, profile)
 }
 
 func (s *GeminiMessagesCompatService) readUpstreamErrorBody(resp *http.Response) []byte {
@@ -742,7 +774,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		}
 		requestIDHeader = idHeader
 
-		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+		resp, err = s.doGeminiUpstream(upstreamReq, account, proxyURL, "gemini_messages")
 		if err != nil {
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
 		}
@@ -1304,7 +1336,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		}
 		requestIDHeader = idHeader
 
-		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+		resp, err = s.doGeminiUpstream(upstreamReq, account, proxyURL, "gemini_native")
 		if err != nil {
 			transportErr := s.handleUpstreamTransportError(ctx, c, account, err)
 			// countTokens 不因上游链路故障而失败：本地估算兜底，不换号。

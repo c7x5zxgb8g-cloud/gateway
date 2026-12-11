@@ -343,6 +343,9 @@ func (s *adminServiceImpl) DuplicateAccount(ctx context.Context, id int64, actor
 	if err := validateOllamaCloudAccountModelPricingGate(s.billingService, duplicate); err != nil {
 		return nil, err
 	}
+	if err := s.ensureStrictProxyCapacity(ctx, duplicate.Platform, duplicate.Type, duplicate.ProxyID, 0); err != nil {
+		return nil, err
+	}
 	if s.accountDuplicateRepo == nil {
 		return nil, errors.New("account duplicate repository is not configured")
 	}
@@ -562,6 +565,9 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		return nil, err
 	}
 	if err := s.ValidateAccountGroupBindings(ctx, groupIDs); err != nil {
+		return nil, err
+	}
+	if err := s.ensureStrictProxyCapacity(ctx, account.Platform, account.Type, account.ProxyID, 0); err != nil {
 		return nil, err
 	}
 	if err := s.accountRepo.Create(ctx, account); err != nil {
@@ -822,11 +828,15 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	}
 	// 影子代理恒继承母账号(由 propagateProxyToShadows 同步),不接受独立编辑——外审 B/P1;
 	// 否则要等母账号下次改 proxy 才被覆盖,期间影子会出现"有时继承、有时独立"的漂移。
+	prevProxyID := cloneAccountValuePointer(account.ProxyID)
 	if input.ProxyID != nil && !account.IsCredentialShadow() {
 		// 0 表示清除代理（前端发送 0 而不是 null 来表达清除意图）
 		if *input.ProxyID == 0 {
 			account.ProxyID = nil
 		} else {
+			if err := s.ensureStrictProxyCapacity(ctx, account.Platform, account.Type, input.ProxyID, account.ID); err != nil {
+				return nil, err
+			}
 			account.ProxyID = input.ProxyID
 		}
 		account.Proxy = nil // 清除关联对象，防止 GORM Save 时根据 Proxy.ID 覆盖 ProxyID
@@ -987,6 +997,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		if err := s.propagateProxyToShadows(ctx, id, account.ProxyID); err != nil {
 			return nil, err
 		}
+	}
+	if !equalInt64Ptr(prevProxyID, account.ProxyID) {
+		s.evictUpstreamClient(account.ID)
 	}
 
 	// 绑定分组
@@ -1153,6 +1166,32 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 					"spark shadow account %d proxy is inherited from its parent and cannot be set in bulk; manage it on the parent account", acc.ID)
 			}
 		}
+		if *input.ProxyID > 0 {
+			var strictTargets []*Account
+			for _, acc := range cachedTargets {
+				if acc != nil && IsStrictProxyAccount(acc.Platform, acc.Type) {
+					strictTargets = append(strictTargets, acc)
+				}
+			}
+			if len(strictTargets) == 1 {
+				if err := s.ensureStrictProxyCapacity(ctx, strictTargets[0].Platform, strictTargets[0].Type, input.ProxyID, strictTargets[0].ID); err != nil {
+					return nil, err
+				}
+			} else if len(strictTargets) > 1 && s.proxyIsolationRepository() != nil {
+				if err := s.ensureStrictProxyCapacity(ctx, strictTargets[0].Platform, strictTargets[0].Type, input.ProxyID, 0); err != nil {
+					return nil, err
+				}
+				maxAccounts := 1
+				if s.proxyRepo != nil {
+					if p, err := s.proxyRepo.GetByID(ctx, *input.ProxyID); err == nil && p != nil {
+						maxAccounts = p.EffectiveMaxAccounts()
+					}
+				}
+				if len(strictTargets) > maxAccounts {
+					return nil, ErrProxyAccountCapacityExceeded
+				}
+			}
+		}
 	}
 
 	// 预加载账号平台信息（混合渠道检查需要）。
@@ -1300,6 +1339,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 			if err := s.propagateProxyToShadows(ctx, accountID, effectiveProxyID); err != nil {
 				return nil, err
 			}
+			s.evictUpstreamClient(accountID)
 		}
 	}
 
@@ -1457,6 +1497,7 @@ func (s *adminServiceImpl) DeleteAccount(ctx context.Context, id int64) error {
 	if err := s.accountRepo.Delete(ctx, id); err != nil {
 		return err
 	}
+	s.evictUpstreamClient(id)
 	return nil
 }
 
@@ -1540,6 +1581,7 @@ func (s *adminServiceImpl) RevertAccountProxyFallback(ctx context.Context, id in
 	if err := s.accountRepo.RevertProxyFallback(ctx, id); err != nil {
 		return err
 	}
+	s.evictUpstreamClient(id)
 	// 加载回退后的账号以获取实际 ProxyID，再传播到影子账号
 	account, err := s.accountRepo.GetByID(ctx, id)
 	if err != nil {
@@ -1948,14 +1990,13 @@ func (s *adminServiceImpl) EnsureAntigravityPrivacy(ctx context.Context, account
 
 	projectID, _ := account.Credentials["project_id"].(string)
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, err := resolveStrictProxyURL(ctx, s.proxyRepo, account.ProxyID, time.Now())
+	if err != nil {
+		logger.LegacyPrintf("service.admin", "ensure_antigravity_privacy_proxy_unavailable: account_id=%d err=%v", account.ID, err)
+		return AntigravityPrivacyFailed
 	}
 
-	mode := setAntigravityPrivacy(ctx, token, projectID, proxyURL)
+	mode := s.antigravityPrivacyService.SetPrivacy(ctx, account, token, projectID, proxyURL)
 	if mode == "" {
 		return ""
 	}
@@ -1981,14 +2022,13 @@ func (s *adminServiceImpl) ForceAntigravityPrivacy(ctx context.Context, account 
 
 	projectID, _ := account.Credentials["project_id"].(string)
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, err := resolveStrictProxyURL(ctx, s.proxyRepo, account.ProxyID, time.Now())
+	if err != nil {
+		logger.LegacyPrintf("service.admin", "force_antigravity_privacy_proxy_unavailable: account_id=%d err=%v", account.ID, err)
+		return AntigravityPrivacyFailed
 	}
 
-	mode := setAntigravityPrivacy(ctx, token, projectID, proxyURL)
+	mode := s.antigravityPrivacyService.SetPrivacy(ctx, account, token, projectID, proxyURL)
 	if mode == "" {
 		return ""
 	}

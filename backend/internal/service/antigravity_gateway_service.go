@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -156,14 +157,60 @@ func (e *PromptTooLongError) Error() string {
 
 // AntigravityGatewayService 处理 Antigravity 平台的 API 转发
 type AntigravityGatewayService struct {
-	accountRepo       AccountRepository
-	tokenProvider     *AntigravityTokenProvider
-	rateLimitService  *RateLimitService
-	httpUpstream      HTTPUpstream
-	settingService    *SettingService
-	cache             GatewayCache // 用于模型级限流时清除粘性会话绑定
-	schedulerSnapshot *SchedulerSnapshotService
-	internal500Cache  Internal500CounterCache // INTERNAL 500 渐进惩罚计数器
+	accountRepo         AccountRepository
+	tokenProvider       *AntigravityTokenProvider
+	rateLimitService    *RateLimitService
+	httpUpstream        HTTPUpstream
+	settingService      *SettingService
+	cache               GatewayCache // 用于模型级限流时清除粘性会话绑定
+	schedulerSnapshot   *SchedulerSnapshotService
+	internal500Cache    Internal500CounterCache // INTERNAL 500 渐进惩罚计数器
+	tlsFPProfileService *TLSFingerprintProfileService
+}
+
+// SetTLSFingerprintProfileService 注入 TLS 指纹模板服务（用于 DoWithTLS 账号级指纹解析）
+func (s *AntigravityGatewayService) SetTLSFingerprintProfileService(svc *TLSFingerprintProfileService) {
+	s.tlsFPProfileService = svc
+}
+
+func (s *AntigravityGatewayService) doAntigravityUpstream(
+	upstream HTTPUpstream,
+	req *http.Request,
+	account *Account,
+	proxyURL string,
+	caller string,
+) (*http.Response, error) {
+	if upstream == nil && s != nil {
+		upstream = s.httpUpstream
+	}
+	if upstream == nil {
+		return nil, antigravity.ErrClientNotConfigured
+	}
+	var cfg *config.Config
+	if s != nil && s.settingService != nil {
+		cfg = s.settingService.cfg
+	}
+	var tlsSvc *TLSFingerprintProfileService
+	if s != nil {
+		tlsSvc = s.tlsFPProfileService
+	}
+	platform := PlatformAntigravity
+	accountType := AccountTypeOAuth
+	var accountID int64
+	var concurrency int
+	if account != nil {
+		if account.Platform != "" {
+			platform = account.Platform
+		}
+		if account.Type != "" {
+			accountType = account.Type
+		}
+		accountID = account.ID
+		concurrency = account.Concurrency
+	}
+	req = prepareStrictEgressRequest(req, cfg, platform, accountType, caller)
+	profile := resolveStrictEgressTLSProfile(tlsSvc, account)
+	return upstream.DoWithTLS(req, proxyURL, accountID, concurrency, profile)
 }
 
 func (s *AntigravityGatewayService) upstreamErrorBodyReadLimit() int64 {

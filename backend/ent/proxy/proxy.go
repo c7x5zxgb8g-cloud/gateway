@@ -43,6 +43,18 @@ const (
 	FieldBackupProxyID = "backup_proxy_id"
 	// FieldExpiryWarnDays holds the string denoting the expiry_warn_days field in the database.
 	FieldExpiryWarnDays = "expiry_warn_days"
+	// FieldAsn holds the string denoting the asn field in the database.
+	FieldAsn = "asn"
+	// FieldSubnetCidr holds the string denoting the subnet_cidr field in the database.
+	FieldSubnetCidr = "subnet_cidr"
+	// FieldPoolRole holds the string denoting the pool_role field in the database.
+	FieldPoolRole = "pool_role"
+	// FieldMaxAccounts holds the string denoting the max_accounts field in the database.
+	FieldMaxAccounts = "max_accounts"
+	// FieldQuarantinedUntil holds the string denoting the quarantined_until field in the database.
+	FieldQuarantinedUntil = "quarantined_until"
+	// FieldQuarantineReason holds the string denoting the quarantine_reason field in the database.
+	FieldQuarantineReason = "quarantine_reason"
 	// EdgeAccounts holds the string denoting the accounts edge name in mutations.
 	EdgeAccounts = "accounts"
 	// EdgePrimaryProxies holds the string denoting the primary_proxies edge name in mutations.
@@ -85,6 +97,12 @@ var Columns = []string{
 	FieldFallbackMode,
 	FieldBackupProxyID,
 	FieldExpiryWarnDays,
+	FieldAsn,
+	FieldSubnetCidr,
+	FieldPoolRole,
+	FieldMaxAccounts,
+	FieldQuarantinedUntil,
+	FieldQuarantineReason,
 }
 
 // ValidColumn reports if the column name is valid (part of the table columns).
@@ -131,6 +149,16 @@ var (
 	FallbackModeValidator func(string) error
 	// DefaultExpiryWarnDays holds the default value on creation for the "expiry_warn_days" field.
 	DefaultExpiryWarnDays int
+	// AsnValidator is a validator for the "asn" field. It is called by the builders before save.
+	AsnValidator func(string) error
+	// SubnetCidrValidator is a validator for the "subnet_cidr" field. It is called by the builders before save.
+	SubnetCidrValidator func(string) error
+	// DefaultPoolRole holds the default value on creation for the "pool_role" field.
+	DefaultPoolRole string
+	// PoolRoleValidator is a validator for the "pool_role" field. It is called by the builders before save.
+	PoolRoleValidator func(string) error
+	// DefaultMaxAccounts holds the default value on creation for the "max_accounts" field.
+	DefaultMaxAccounts int
 )
 
 // OrderOption defines the ordering options for the Proxy queries.
@@ -209,6 +237,36 @@ func ByBackupProxyID(opts ...sql.OrderTermOption) OrderOption {
 // ByExpiryWarnDays orders the results by the expiry_warn_days field.
 func ByExpiryWarnDays(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldExpiryWarnDays, opts...).ToFunc()
+}
+
+// ByAsn orders the results by the asn field.
+func ByAsn(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldAsn, opts...).ToFunc()
+}
+
+// BySubnetCidr orders the results by the subnet_cidr field.
+func BySubnetCidr(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSubnetCidr, opts...).ToFunc()
+}
+
+// ByPoolRole orders the results by the pool_role field.
+func ByPoolRole(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldPoolRole, opts...).ToFunc()
+}
+
+// ByMaxAccounts orders the results by the max_accounts field.
+func ByMaxAccounts(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldMaxAccounts, opts...).ToFunc()
+}
+
+// ByQuarantinedUntil orders the results by the quarantined_until field.
+func ByQuarantinedUntil(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldQuarantinedUntil, opts...).ToFunc()
+}
+
+// ByQuarantineReason orders the results by the quarantine_reason field.
+func ByQuarantineReason(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldQuarantineReason, opts...).ToFunc()
 }
 
 // ByAccountsCount orders the results by accounts count.

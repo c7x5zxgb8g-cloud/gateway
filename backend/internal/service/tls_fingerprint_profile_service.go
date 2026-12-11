@@ -2,7 +2,10 @@ package service
 
 import (
 	"context"
-	"math/rand/v2"
+	"encoding/binary"
+	"encoding/json"
+	"hash/fnv"
+	"sort"
 	"sync"
 	"time"
 
@@ -10,6 +13,80 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 )
+
+const (
+	// AccountExtraTLSFPProfileIDKey stores the pinned TLS fingerprint profile ID on Account.Extra.
+	AccountExtraTLSFPProfileIDKey = "tls_fp_profile_id"
+	// AccountExtraTLSFingerprintProfileIDKey is the legacy/admin-UI Account.Extra key.
+	AccountExtraTLSFingerprintProfileIDKey = "tls_fingerprint_profile_id"
+)
+
+// DefaultAntigravityTLSProfile returns the built-in desktop Chromium-like TLS
+// fingerprint profile for Antigravity accounts, advertising ALPN ["h2", "http/1.1"]
+// with GREASE enabled rather than falling back to Node.js 24.x.
+func DefaultAntigravityTLSProfile() *tlsfingerprint.Profile {
+	return &tlsfingerprint.Profile{
+		Name:         "Built-in Default (Antigravity Desktop Chromium)",
+		EnableGREASE: true,
+		CipherSuites: []uint16{
+			0x0a0a, // GREASE
+			0x1301, // TLS_AES_128_GCM_SHA256
+			0x1302, // TLS_AES_256_GCM_SHA384
+			0x1303, // TLS_CHACHA20_POLY1305_SHA256
+			0xc02b, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+			0xc02f, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+			0xc02c, // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+			0xc030, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+			0xcca9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+			0xcca8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+			0xc013, // TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+			0xc014, // TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
+			0x009c, // TLS_RSA_WITH_AES_128_GCM_SHA256
+			0x009d, // TLS_RSA_WITH_AES_256_GCM_SHA384
+			0x002f, // TLS_RSA_WITH_AES_128_CBC_SHA
+			0x0035, // TLS_RSA_WITH_AES_256_CBC_SHA
+		},
+		Curves: []uint16{
+			0x0a0a, // GREASE
+			0x001d, // X25519
+			0x0017, // secp256r1
+			0x0018, // secp384r1
+		},
+		PointFormats: []uint16{0},
+		SignatureAlgorithms: []uint16{
+			0x0403, // ecdsa_secp256r1_sha256
+			0x0804, // rsa_pss_rsae_sha256
+			0x0401, // rsa_pkcs1_sha256
+			0x0503, // ecdsa_secp384r1_sha384
+			0x0805, // rsa_pss_rsae_sha384
+			0x0501, // rsa_pkcs1_sha384
+			0x0806, // rsa_pss_rsae_sha512
+			0x0601, // rsa_pkcs1_sha512
+		},
+		ALPNProtocols:     []string{"h2", "http/1.1"},
+		SupportedVersions: []uint16{0x0a0a, 0x0304, 0x0303}, // GREASE, TLS 1.3, TLS 1.2
+		KeyShareGroups:    []uint16{0x0a0a, 0x001d},         // GREASE, X25519
+		PSKModes:          []uint16{1},                      // psk_dhe_ke
+		Extensions: []uint16{
+			0x0a0a, // GREASE
+			0,      // server_name
+			23,     // extended_master_secret
+			65281,  // renegotiation_info
+			10,     // supported_groups
+			11,     // ec_point_formats
+			35,     // session_ticket
+			16,     // alpn
+			5,      // status_request
+			13,     // signature_algorithms
+			18,     // signed_certificate_timestamp
+			51,     // key_share
+			45,     // psk_key_exchange_modes
+			43,     // supported_versions
+			65037,  // encrypted_client_hello (GREASE ECH)
+			0x0a0a, // GREASE
+		},
+	}
+}
 
 // TLSFingerprintProfileRepository 定义 TLS 指纹模板的数据访问接口
 type TLSFingerprintProfileRepository interface {
@@ -37,6 +114,7 @@ type TLSFingerprintProfileService struct {
 	// 本地 ID→Profile 映射缓存，用于 DoWithTLS 热路径快速查找
 	localCache map[int64]*model.TLSFingerprintProfile
 	localMu    sync.RWMutex
+	pinMu      sync.RWMutex
 }
 
 // NewTLSFingerprintProfileService 创建 TLS 指纹模板服务
@@ -135,6 +213,9 @@ func (s *TLSFingerprintProfileService) Delete(ctx context.Context, id int64) err
 // GetProfileByID 根据 ID 从本地缓存获取 Profile（用于 DoWithTLS 热路径）
 // 返回 nil 表示未找到，调用方应 fallback 到内置默认 Profile
 func (s *TLSFingerprintProfileService) GetProfileByID(id int64) *tlsfingerprint.Profile {
+	if s == nil {
+		return nil
+	}
 	s.localMu.RLock()
 	p, ok := s.localCache[id]
 	s.localMu.RUnlock()
@@ -145,50 +226,148 @@ func (s *TLSFingerprintProfileService) GetProfileByID(id int64) *tlsfingerprint.
 	return nil
 }
 
-// getRandomProfile 从本地缓存中随机选择一个 Profile
-func (s *TLSFingerprintProfileService) getRandomProfile() *tlsfingerprint.Profile {
-	s.localMu.RLock()
-	defer s.localMu.RUnlock()
-
-	if len(s.localCache) == 0 {
-		return nil
+// selectDeterministicProfile 根据 accountID 从本地缓存中确定性选择一个 Profile。
+// 使用按 ID 升序排列的列表 + FNV-1a(accountID) 取模，确保同一账号始终映射到同一指纹模板。
+func (s *TLSFingerprintProfileService) selectDeterministicProfile(accountID int64) (*model.TLSFingerprintProfile, *tlsfingerprint.Profile) {
+	if s == nil {
+		return nil, nil
 	}
-
-	// 收集所有 profile
+	s.localMu.RLock()
+	if len(s.localCache) == 0 {
+		s.localMu.RUnlock()
+		return nil, nil
+	}
 	profiles := make([]*model.TLSFingerprintProfile, 0, len(s.localCache))
 	for _, p := range s.localCache {
 		if p != nil {
 			profiles = append(profiles, p)
 		}
 	}
+	s.localMu.RUnlock()
+
 	if len(profiles) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	return profiles[rand.IntN(len(profiles))].ToTLSProfile()
+	sort.Slice(profiles, func(i, j int) bool {
+		return profiles[i].ID < profiles[j].ID
+	})
+
+	h := fnv.New64a()
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], uint64(accountID))
+	_, _ = h.Write(buf[:])
+	idx := int(h.Sum64() % uint64(len(profiles)))
+	selected := profiles[idx]
+	return selected, selected.ToTLSProfile()
+}
+
+func readTLSProfileIDFromExtra(extra map[string]any, key string) int64 {
+	if extra == nil {
+		return 0
+	}
+	v, ok := extra[key]
+	if !ok {
+		return 0
+	}
+	switch id := v.(type) {
+	case float64:
+		return int64(id)
+	case int64:
+		return id
+	case int:
+		return int64(id)
+	case int32:
+		return int64(id)
+	case json.Number:
+		if i, err := id.Int64(); err == nil {
+			return i
+		}
+	}
+	return 0
+}
+
+func isAntigravityTLSFingerprintEnabled(account *Account) bool {
+	if account == nil || account.Platform != PlatformAntigravity {
+		return false
+	}
+	if account.Extra != nil {
+		if v, ok := account.Extra["enable_tls_fingerprint"]; ok {
+			if enabled, ok := v.(bool); ok {
+				return enabled
+			}
+		}
+	}
+	return true
+}
+
+func (s *TLSFingerprintProfileService) pinAccountTLSProfileID(account *Account, profileID int64) {
+	if account == nil || profileID <= 0 {
+		return
+	}
+	if s != nil {
+		s.pinMu.Lock()
+		defer s.pinMu.Unlock()
+	}
+	if account.Extra == nil {
+		account.Extra = make(map[string]any)
+	}
+	account.Extra[AccountExtraTLSFPProfileIDKey] = profileID
+	legacyID := readTLSProfileIDFromExtra(account.Extra, AccountExtraTLSFingerprintProfileIDKey)
+	if legacyID == 0 || legacyID == -1 {
+		account.Extra[AccountExtraTLSFingerprintProfileIDKey] = profileID
+	}
 }
 
 // ResolveTLSProfile 根据 Account 的配置解析出运行时 TLS Profile
 //
 // 逻辑：
-//  1. 未启用 TLS 指纹 → 返回 nil（不伪装）
-//  2. 启用 + 绑定了 profile_id → 从缓存查找对应 profile
-//  3. 启用 + 未绑定或找不到 → 返回空 Profile（使用代码内置默认值）
+//  1. 未启用 TLS 指纹 → 返回 nil（不伪装）；Antigravity 账号默认启用，除非显式关闭
+//  2. 启用 + 绑定了 profile_id (> 0) → 从缓存查找对应 profile
+//  3. 启用 + profile_id == -1（自动分配） → 按 account.ID 确定性选择并回写锁定到 account.Extra["tls_fp_profile_id"]
+//  4. 启用 + 未绑定或找不到 → Antigravity 使用桌面 Chromium H2 默认指纹，其余平台使用内置 Node.js 24.x 默认指纹
 func (s *TLSFingerprintProfileService) ResolveTLSProfile(account *Account) *tlsfingerprint.Profile {
-	if account == nil || !account.IsTLSFingerprintEnabled() {
+	if account == nil {
 		return nil
 	}
-	id := account.GetTLSFingerprintProfileID()
+	isAntigravity := account.Platform == PlatformAntigravity
+
+	if s != nil {
+		s.pinMu.RLock()
+	}
+	var enabled bool
+	if isAntigravity {
+		enabled = isAntigravityTLSFingerprintEnabled(account)
+	} else {
+		enabled = account.IsTLSFingerprintEnabled()
+	}
+	var id int64
+	if enabled {
+		id = readTLSProfileIDFromExtra(account.Extra, AccountExtraTLSFPProfileIDKey)
+		if id == 0 {
+			id = account.GetTLSFingerprintProfileID()
+		}
+	}
+	if s != nil {
+		s.pinMu.RUnlock()
+	}
+
+	if !enabled {
+		return nil
+	}
 	if id > 0 {
 		if p := s.GetProfileByID(id); p != nil {
 			return p
 		}
 	}
 	if id == -1 {
-		// 随机选择一个 profile
-		if p := s.getRandomProfile(); p != nil {
+		if selected, p := s.selectDeterministicProfile(account.ID); selected != nil && p != nil {
+			s.pinAccountTLSProfileID(account, selected.ID)
 			return p
 		}
+	}
+	if isAntigravity {
+		return DefaultAntigravityTLSProfile()
 	}
 	// TLS 启用但无绑定 profile → 空 Profile → dialer 使用内置默认值
 	return &tlsfingerprint.Profile{Name: "Built-in Default (Node.js 24.x)"}

@@ -118,9 +118,11 @@ func expectProxyUpdateReload(mock sqlmock.Sqlmock, id int64, host, username, pas
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "created_at", "updated_at", "deleted_at", "name", "protocol", "host", "port",
 			"username", "password", "status", "expires_at", "fallback_mode", "backup_proxy_id", "expiry_warn_days",
+			"asn", "subnet_cidr", "pool_role", "max_accounts", "quarantined_until", "quarantine_reason",
 		}).AddRow(
 			id, now, now, nil, "proxy", "http", host, 8080,
 			username, password, service.StatusActive, nil, service.FallbackModeNone, nil, 0,
+			nil, nil, service.ProxyPoolRoleActive, 1, nil, nil,
 		))
 }
 

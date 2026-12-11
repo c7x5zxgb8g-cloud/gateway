@@ -187,6 +187,90 @@ func (_c *ProxyCreate) SetNillableExpiryWarnDays(v *int) *ProxyCreate {
 	return _c
 }
 
+// SetAsn sets the "asn" field.
+func (_c *ProxyCreate) SetAsn(v string) *ProxyCreate {
+	_c.mutation.SetAsn(v)
+	return _c
+}
+
+// SetNillableAsn sets the "asn" field if the given value is not nil.
+func (_c *ProxyCreate) SetNillableAsn(v *string) *ProxyCreate {
+	if v != nil {
+		_c.SetAsn(*v)
+	}
+	return _c
+}
+
+// SetSubnetCidr sets the "subnet_cidr" field.
+func (_c *ProxyCreate) SetSubnetCidr(v string) *ProxyCreate {
+	_c.mutation.SetSubnetCidr(v)
+	return _c
+}
+
+// SetNillableSubnetCidr sets the "subnet_cidr" field if the given value is not nil.
+func (_c *ProxyCreate) SetNillableSubnetCidr(v *string) *ProxyCreate {
+	if v != nil {
+		_c.SetSubnetCidr(*v)
+	}
+	return _c
+}
+
+// SetPoolRole sets the "pool_role" field.
+func (_c *ProxyCreate) SetPoolRole(v string) *ProxyCreate {
+	_c.mutation.SetPoolRole(v)
+	return _c
+}
+
+// SetNillablePoolRole sets the "pool_role" field if the given value is not nil.
+func (_c *ProxyCreate) SetNillablePoolRole(v *string) *ProxyCreate {
+	if v != nil {
+		_c.SetPoolRole(*v)
+	}
+	return _c
+}
+
+// SetMaxAccounts sets the "max_accounts" field.
+func (_c *ProxyCreate) SetMaxAccounts(v int) *ProxyCreate {
+	_c.mutation.SetMaxAccounts(v)
+	return _c
+}
+
+// SetNillableMaxAccounts sets the "max_accounts" field if the given value is not nil.
+func (_c *ProxyCreate) SetNillableMaxAccounts(v *int) *ProxyCreate {
+	if v != nil {
+		_c.SetMaxAccounts(*v)
+	}
+	return _c
+}
+
+// SetQuarantinedUntil sets the "quarantined_until" field.
+func (_c *ProxyCreate) SetQuarantinedUntil(v time.Time) *ProxyCreate {
+	_c.mutation.SetQuarantinedUntil(v)
+	return _c
+}
+
+// SetNillableQuarantinedUntil sets the "quarantined_until" field if the given value is not nil.
+func (_c *ProxyCreate) SetNillableQuarantinedUntil(v *time.Time) *ProxyCreate {
+	if v != nil {
+		_c.SetQuarantinedUntil(*v)
+	}
+	return _c
+}
+
+// SetQuarantineReason sets the "quarantine_reason" field.
+func (_c *ProxyCreate) SetQuarantineReason(v string) *ProxyCreate {
+	_c.mutation.SetQuarantineReason(v)
+	return _c
+}
+
+// SetNillableQuarantineReason sets the "quarantine_reason" field if the given value is not nil.
+func (_c *ProxyCreate) SetNillableQuarantineReason(v *string) *ProxyCreate {
+	if v != nil {
+		_c.SetQuarantineReason(*v)
+	}
+	return _c
+}
+
 // AddAccountIDs adds the "accounts" edge to the Account entity by IDs.
 func (_c *ProxyCreate) AddAccountIDs(ids ...int64) *ProxyCreate {
 	_c.mutation.AddAccountIDs(ids...)
@@ -285,6 +369,14 @@ func (_c *ProxyCreate) defaults() error {
 		v := proxy.DefaultExpiryWarnDays
 		_c.mutation.SetExpiryWarnDays(v)
 	}
+	if _, ok := _c.mutation.PoolRole(); !ok {
+		v := proxy.DefaultPoolRole
+		_c.mutation.SetPoolRole(v)
+	}
+	if _, ok := _c.mutation.MaxAccounts(); !ok {
+		v := proxy.DefaultMaxAccounts
+		_c.mutation.SetMaxAccounts(v)
+	}
 	return nil
 }
 
@@ -351,6 +443,27 @@ func (_c *ProxyCreate) check() error {
 	}
 	if _, ok := _c.mutation.ExpiryWarnDays(); !ok {
 		return &ValidationError{Name: "expiry_warn_days", err: errors.New(`ent: missing required field "Proxy.expiry_warn_days"`)}
+	}
+	if v, ok := _c.mutation.Asn(); ok {
+		if err := proxy.AsnValidator(v); err != nil {
+			return &ValidationError{Name: "asn", err: fmt.Errorf(`ent: validator failed for field "Proxy.asn": %w`, err)}
+		}
+	}
+	if v, ok := _c.mutation.SubnetCidr(); ok {
+		if err := proxy.SubnetCidrValidator(v); err != nil {
+			return &ValidationError{Name: "subnet_cidr", err: fmt.Errorf(`ent: validator failed for field "Proxy.subnet_cidr": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.PoolRole(); !ok {
+		return &ValidationError{Name: "pool_role", err: errors.New(`ent: missing required field "Proxy.pool_role"`)}
+	}
+	if v, ok := _c.mutation.PoolRole(); ok {
+		if err := proxy.PoolRoleValidator(v); err != nil {
+			return &ValidationError{Name: "pool_role", err: fmt.Errorf(`ent: validator failed for field "Proxy.pool_role": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.MaxAccounts(); !ok {
+		return &ValidationError{Name: "max_accounts", err: errors.New(`ent: missing required field "Proxy.max_accounts"`)}
 	}
 	return nil
 }
@@ -430,6 +543,30 @@ func (_c *ProxyCreate) createSpec() (*Proxy, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.ExpiryWarnDays(); ok {
 		_spec.SetField(proxy.FieldExpiryWarnDays, field.TypeInt, value)
 		_node.ExpiryWarnDays = value
+	}
+	if value, ok := _c.mutation.Asn(); ok {
+		_spec.SetField(proxy.FieldAsn, field.TypeString, value)
+		_node.Asn = &value
+	}
+	if value, ok := _c.mutation.SubnetCidr(); ok {
+		_spec.SetField(proxy.FieldSubnetCidr, field.TypeString, value)
+		_node.SubnetCidr = &value
+	}
+	if value, ok := _c.mutation.PoolRole(); ok {
+		_spec.SetField(proxy.FieldPoolRole, field.TypeString, value)
+		_node.PoolRole = value
+	}
+	if value, ok := _c.mutation.MaxAccounts(); ok {
+		_spec.SetField(proxy.FieldMaxAccounts, field.TypeInt, value)
+		_node.MaxAccounts = value
+	}
+	if value, ok := _c.mutation.QuarantinedUntil(); ok {
+		_spec.SetField(proxy.FieldQuarantinedUntil, field.TypeTime, value)
+		_node.QuarantinedUntil = &value
+	}
+	if value, ok := _c.mutation.QuarantineReason(); ok {
+		_spec.SetField(proxy.FieldQuarantineReason, field.TypeString, value)
+		_node.QuarantineReason = &value
 	}
 	if nodes := _c.mutation.AccountsIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
@@ -730,6 +867,108 @@ func (u *ProxyUpsert) AddExpiryWarnDays(v int) *ProxyUpsert {
 	return u
 }
 
+// SetAsn sets the "asn" field.
+func (u *ProxyUpsert) SetAsn(v string) *ProxyUpsert {
+	u.Set(proxy.FieldAsn, v)
+	return u
+}
+
+// UpdateAsn sets the "asn" field to the value that was provided on create.
+func (u *ProxyUpsert) UpdateAsn() *ProxyUpsert {
+	u.SetExcluded(proxy.FieldAsn)
+	return u
+}
+
+// ClearAsn clears the value of the "asn" field.
+func (u *ProxyUpsert) ClearAsn() *ProxyUpsert {
+	u.SetNull(proxy.FieldAsn)
+	return u
+}
+
+// SetSubnetCidr sets the "subnet_cidr" field.
+func (u *ProxyUpsert) SetSubnetCidr(v string) *ProxyUpsert {
+	u.Set(proxy.FieldSubnetCidr, v)
+	return u
+}
+
+// UpdateSubnetCidr sets the "subnet_cidr" field to the value that was provided on create.
+func (u *ProxyUpsert) UpdateSubnetCidr() *ProxyUpsert {
+	u.SetExcluded(proxy.FieldSubnetCidr)
+	return u
+}
+
+// ClearSubnetCidr clears the value of the "subnet_cidr" field.
+func (u *ProxyUpsert) ClearSubnetCidr() *ProxyUpsert {
+	u.SetNull(proxy.FieldSubnetCidr)
+	return u
+}
+
+// SetPoolRole sets the "pool_role" field.
+func (u *ProxyUpsert) SetPoolRole(v string) *ProxyUpsert {
+	u.Set(proxy.FieldPoolRole, v)
+	return u
+}
+
+// UpdatePoolRole sets the "pool_role" field to the value that was provided on create.
+func (u *ProxyUpsert) UpdatePoolRole() *ProxyUpsert {
+	u.SetExcluded(proxy.FieldPoolRole)
+	return u
+}
+
+// SetMaxAccounts sets the "max_accounts" field.
+func (u *ProxyUpsert) SetMaxAccounts(v int) *ProxyUpsert {
+	u.Set(proxy.FieldMaxAccounts, v)
+	return u
+}
+
+// UpdateMaxAccounts sets the "max_accounts" field to the value that was provided on create.
+func (u *ProxyUpsert) UpdateMaxAccounts() *ProxyUpsert {
+	u.SetExcluded(proxy.FieldMaxAccounts)
+	return u
+}
+
+// AddMaxAccounts adds v to the "max_accounts" field.
+func (u *ProxyUpsert) AddMaxAccounts(v int) *ProxyUpsert {
+	u.Add(proxy.FieldMaxAccounts, v)
+	return u
+}
+
+// SetQuarantinedUntil sets the "quarantined_until" field.
+func (u *ProxyUpsert) SetQuarantinedUntil(v time.Time) *ProxyUpsert {
+	u.Set(proxy.FieldQuarantinedUntil, v)
+	return u
+}
+
+// UpdateQuarantinedUntil sets the "quarantined_until" field to the value that was provided on create.
+func (u *ProxyUpsert) UpdateQuarantinedUntil() *ProxyUpsert {
+	u.SetExcluded(proxy.FieldQuarantinedUntil)
+	return u
+}
+
+// ClearQuarantinedUntil clears the value of the "quarantined_until" field.
+func (u *ProxyUpsert) ClearQuarantinedUntil() *ProxyUpsert {
+	u.SetNull(proxy.FieldQuarantinedUntil)
+	return u
+}
+
+// SetQuarantineReason sets the "quarantine_reason" field.
+func (u *ProxyUpsert) SetQuarantineReason(v string) *ProxyUpsert {
+	u.Set(proxy.FieldQuarantineReason, v)
+	return u
+}
+
+// UpdateQuarantineReason sets the "quarantine_reason" field to the value that was provided on create.
+func (u *ProxyUpsert) UpdateQuarantineReason() *ProxyUpsert {
+	u.SetExcluded(proxy.FieldQuarantineReason)
+	return u
+}
+
+// ClearQuarantineReason clears the value of the "quarantine_reason" field.
+func (u *ProxyUpsert) ClearQuarantineReason() *ProxyUpsert {
+	u.SetNull(proxy.FieldQuarantineReason)
+	return u
+}
+
 // UpdateNewValues updates the mutable fields using the new values that were set on create.
 // Using this option is equivalent to using:
 //
@@ -1003,6 +1242,125 @@ func (u *ProxyUpsertOne) AddExpiryWarnDays(v int) *ProxyUpsertOne {
 func (u *ProxyUpsertOne) UpdateExpiryWarnDays() *ProxyUpsertOne {
 	return u.Update(func(s *ProxyUpsert) {
 		s.UpdateExpiryWarnDays()
+	})
+}
+
+// SetAsn sets the "asn" field.
+func (u *ProxyUpsertOne) SetAsn(v string) *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.SetAsn(v)
+	})
+}
+
+// UpdateAsn sets the "asn" field to the value that was provided on create.
+func (u *ProxyUpsertOne) UpdateAsn() *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.UpdateAsn()
+	})
+}
+
+// ClearAsn clears the value of the "asn" field.
+func (u *ProxyUpsertOne) ClearAsn() *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.ClearAsn()
+	})
+}
+
+// SetSubnetCidr sets the "subnet_cidr" field.
+func (u *ProxyUpsertOne) SetSubnetCidr(v string) *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.SetSubnetCidr(v)
+	})
+}
+
+// UpdateSubnetCidr sets the "subnet_cidr" field to the value that was provided on create.
+func (u *ProxyUpsertOne) UpdateSubnetCidr() *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.UpdateSubnetCidr()
+	})
+}
+
+// ClearSubnetCidr clears the value of the "subnet_cidr" field.
+func (u *ProxyUpsertOne) ClearSubnetCidr() *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.ClearSubnetCidr()
+	})
+}
+
+// SetPoolRole sets the "pool_role" field.
+func (u *ProxyUpsertOne) SetPoolRole(v string) *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.SetPoolRole(v)
+	})
+}
+
+// UpdatePoolRole sets the "pool_role" field to the value that was provided on create.
+func (u *ProxyUpsertOne) UpdatePoolRole() *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.UpdatePoolRole()
+	})
+}
+
+// SetMaxAccounts sets the "max_accounts" field.
+func (u *ProxyUpsertOne) SetMaxAccounts(v int) *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.SetMaxAccounts(v)
+	})
+}
+
+// AddMaxAccounts adds v to the "max_accounts" field.
+func (u *ProxyUpsertOne) AddMaxAccounts(v int) *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.AddMaxAccounts(v)
+	})
+}
+
+// UpdateMaxAccounts sets the "max_accounts" field to the value that was provided on create.
+func (u *ProxyUpsertOne) UpdateMaxAccounts() *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.UpdateMaxAccounts()
+	})
+}
+
+// SetQuarantinedUntil sets the "quarantined_until" field.
+func (u *ProxyUpsertOne) SetQuarantinedUntil(v time.Time) *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.SetQuarantinedUntil(v)
+	})
+}
+
+// UpdateQuarantinedUntil sets the "quarantined_until" field to the value that was provided on create.
+func (u *ProxyUpsertOne) UpdateQuarantinedUntil() *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.UpdateQuarantinedUntil()
+	})
+}
+
+// ClearQuarantinedUntil clears the value of the "quarantined_until" field.
+func (u *ProxyUpsertOne) ClearQuarantinedUntil() *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.ClearQuarantinedUntil()
+	})
+}
+
+// SetQuarantineReason sets the "quarantine_reason" field.
+func (u *ProxyUpsertOne) SetQuarantineReason(v string) *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.SetQuarantineReason(v)
+	})
+}
+
+// UpdateQuarantineReason sets the "quarantine_reason" field to the value that was provided on create.
+func (u *ProxyUpsertOne) UpdateQuarantineReason() *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.UpdateQuarantineReason()
+	})
+}
+
+// ClearQuarantineReason clears the value of the "quarantine_reason" field.
+func (u *ProxyUpsertOne) ClearQuarantineReason() *ProxyUpsertOne {
+	return u.Update(func(s *ProxyUpsert) {
+		s.ClearQuarantineReason()
 	})
 }
 
@@ -1445,6 +1803,125 @@ func (u *ProxyUpsertBulk) AddExpiryWarnDays(v int) *ProxyUpsertBulk {
 func (u *ProxyUpsertBulk) UpdateExpiryWarnDays() *ProxyUpsertBulk {
 	return u.Update(func(s *ProxyUpsert) {
 		s.UpdateExpiryWarnDays()
+	})
+}
+
+// SetAsn sets the "asn" field.
+func (u *ProxyUpsertBulk) SetAsn(v string) *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.SetAsn(v)
+	})
+}
+
+// UpdateAsn sets the "asn" field to the value that was provided on create.
+func (u *ProxyUpsertBulk) UpdateAsn() *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.UpdateAsn()
+	})
+}
+
+// ClearAsn clears the value of the "asn" field.
+func (u *ProxyUpsertBulk) ClearAsn() *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.ClearAsn()
+	})
+}
+
+// SetSubnetCidr sets the "subnet_cidr" field.
+func (u *ProxyUpsertBulk) SetSubnetCidr(v string) *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.SetSubnetCidr(v)
+	})
+}
+
+// UpdateSubnetCidr sets the "subnet_cidr" field to the value that was provided on create.
+func (u *ProxyUpsertBulk) UpdateSubnetCidr() *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.UpdateSubnetCidr()
+	})
+}
+
+// ClearSubnetCidr clears the value of the "subnet_cidr" field.
+func (u *ProxyUpsertBulk) ClearSubnetCidr() *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.ClearSubnetCidr()
+	})
+}
+
+// SetPoolRole sets the "pool_role" field.
+func (u *ProxyUpsertBulk) SetPoolRole(v string) *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.SetPoolRole(v)
+	})
+}
+
+// UpdatePoolRole sets the "pool_role" field to the value that was provided on create.
+func (u *ProxyUpsertBulk) UpdatePoolRole() *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.UpdatePoolRole()
+	})
+}
+
+// SetMaxAccounts sets the "max_accounts" field.
+func (u *ProxyUpsertBulk) SetMaxAccounts(v int) *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.SetMaxAccounts(v)
+	})
+}
+
+// AddMaxAccounts adds v to the "max_accounts" field.
+func (u *ProxyUpsertBulk) AddMaxAccounts(v int) *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.AddMaxAccounts(v)
+	})
+}
+
+// UpdateMaxAccounts sets the "max_accounts" field to the value that was provided on create.
+func (u *ProxyUpsertBulk) UpdateMaxAccounts() *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.UpdateMaxAccounts()
+	})
+}
+
+// SetQuarantinedUntil sets the "quarantined_until" field.
+func (u *ProxyUpsertBulk) SetQuarantinedUntil(v time.Time) *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.SetQuarantinedUntil(v)
+	})
+}
+
+// UpdateQuarantinedUntil sets the "quarantined_until" field to the value that was provided on create.
+func (u *ProxyUpsertBulk) UpdateQuarantinedUntil() *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.UpdateQuarantinedUntil()
+	})
+}
+
+// ClearQuarantinedUntil clears the value of the "quarantined_until" field.
+func (u *ProxyUpsertBulk) ClearQuarantinedUntil() *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.ClearQuarantinedUntil()
+	})
+}
+
+// SetQuarantineReason sets the "quarantine_reason" field.
+func (u *ProxyUpsertBulk) SetQuarantineReason(v string) *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.SetQuarantineReason(v)
+	})
+}
+
+// UpdateQuarantineReason sets the "quarantine_reason" field to the value that was provided on create.
+func (u *ProxyUpsertBulk) UpdateQuarantineReason() *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.UpdateQuarantineReason()
+	})
+}
+
+// ClearQuarantineReason clears the value of the "quarantine_reason" field.
+func (u *ProxyUpsertBulk) ClearQuarantineReason() *ProxyUpsertBulk {
+	return u.Update(func(s *ProxyUpsert) {
+		s.ClearQuarantineReason()
 	})
 }
 

@@ -138,10 +138,12 @@ func ProvideTokenRefreshService(
 	proxyRepo ProxyRepository,
 	refreshAPI *OAuthRefreshAPI,
 	runtimeBlocker AccountRuntimeBlocker,
+	antigravityPrivacyService *AntigravityPrivacyService,
 ) *TokenRefreshService {
 	svc := NewTokenRefreshService(accountRepo, oauthService, openaiOAuthService, geminiOAuthService, antigravityOAuthService, cacheInvalidator, schedulerCache, cfg, tempUnschedCache, grokOAuthService)
-	// 注入 OpenAI privacy opt-out 依赖
+	// 注入 OpenAI / Antigravity privacy 依赖
 	svc.SetPrivacyDeps(privacyClientFactory, proxyRepo)
+	svc.SetAntigravityPrivacyService(antigravityPrivacyService)
 	// 注入统一 OAuth 刷新 API（消除 TokenRefreshService 与 TokenProvider 之间的竞争条件）
 	svc.SetRefreshAPI(refreshAPI)
 	// 调用侧显式注入后台刷新策略，避免策略漂移
@@ -876,7 +878,7 @@ var ProviderSet = wire.NewSet(
 	ProvideAuthCacheInvalidationWorker,
 	NewGroupService,
 	NewCompositeRouteResolver,
-	NewAccountService,
+	ProvideAccountService,
 	NewProxyService,
 	NewRedeemService,
 	NewPromoService,
@@ -886,7 +888,7 @@ var ProviderSet = wire.NewSet(
 	NewBillingService,
 	ProvideBillingCacheService,
 	NewAnnouncementService,
-	NewAdminService,
+	ProvideAdminService,
 	NewGatewayService,
 	NewOpenAIGatewayService,
 	ProvideImageStorageSettingService,
@@ -907,10 +909,11 @@ var ProviderSet = wire.NewSet(
 	NewGeminiQuotaService,
 	NewCompositeTokenCacheInvalidator,
 	wire.Bind(new(TokenCacheInvalidator), new(*CompositeTokenCacheInvalidator)),
+	NewAntigravityPrivacyService,
 	NewAntigravityOAuthService,
 	ProvideOAuthRefreshAPI,
 	ProvideGeminiTokenProvider,
-	NewGeminiMessagesCompatService,
+	ProvideGeminiMessagesCompatService,
 	ProvideAntigravityTokenProvider,
 	ProvideGrokTokenProvider,
 	ProvideOpenAITokenProvider,
@@ -921,7 +924,7 @@ var ProviderSet = wire.NewSet(
 	ProvideCNProviderBalanceService,
 	ProvideCNProviderBalanceCheckService,
 	ProvideClaudeTokenProvider,
-	NewAntigravityGatewayService,
+	ProvideAntigravityGatewayService,
 	ProvideRateLimitService,
 	ProvideAccountUsageService,
 	ProvideAccountTestService,
@@ -1104,4 +1107,141 @@ func ProvideClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeT
 	s := NewClaudeResetCreditService(accounts, tokens, proxies, settings)
 	s.ConfigureRedemption(idem, locks)
 	return s
+}
+
+// ProvideAntigravityGatewayService wires TLSFingerprintProfileService into AntigravityGatewayService
+// while keeping NewAntigravityGatewayService compatible with existing unit tests.
+func ProvideAntigravityGatewayService(
+	accountRepo AccountRepository,
+	cache GatewayCache,
+	schedulerSnapshot *SchedulerSnapshotService,
+	tokenProvider *AntigravityTokenProvider,
+	rateLimitService *RateLimitService,
+	httpUpstream HTTPUpstream,
+	settingService *SettingService,
+	internal500Cache Internal500CounterCache,
+	tlsFPProfileService *TLSFingerprintProfileService,
+) *AntigravityGatewayService {
+	svc := NewAntigravityGatewayService(
+		accountRepo,
+		cache,
+		schedulerSnapshot,
+		tokenProvider,
+		rateLimitService,
+		httpUpstream,
+		settingService,
+		internal500Cache,
+	)
+	svc.SetTLSFingerprintProfileService(tlsFPProfileService)
+	return svc
+}
+
+// ProvideGeminiMessagesCompatService wires TLSFingerprintProfileService into GeminiMessagesCompatService
+// while keeping NewGeminiMessagesCompatService compatible with existing unit tests.
+func ProvideGeminiMessagesCompatService(
+	accountRepo AccountRepository,
+	groupRepo GroupRepository,
+	cache GatewayCache,
+	schedulerSnapshot *SchedulerSnapshotService,
+	tokenProvider *GeminiTokenProvider,
+	rateLimitService *RateLimitService,
+	httpUpstream HTTPUpstream,
+	antigravityGatewayService *AntigravityGatewayService,
+	cfg *config.Config,
+	tlsFPProfileService *TLSFingerprintProfileService,
+) *GeminiMessagesCompatService {
+	svc := NewGeminiMessagesCompatService(
+		accountRepo,
+		groupRepo,
+		cache,
+		schedulerSnapshot,
+		tokenProvider,
+		rateLimitService,
+		httpUpstream,
+		antigravityGatewayService,
+		cfg,
+	)
+	svc.SetTLSFingerprintProfileService(tlsFPProfileService)
+	return svc
+}
+
+// ProvideAccountService wires strict proxy isolation and upstream client eviction into AccountService.
+func ProvideAccountService(
+	accountRepo AccountRepository,
+	groupRepo GroupRepository,
+	billingService *BillingService,
+	proxyIsolationRepo ProxyIsolationRepository,
+	upstreamClientEvictor UpstreamClientEvictor,
+) *AccountService {
+	svc := NewAccountService(accountRepo, groupRepo, billingService)
+	svc.SetProxyIsolationRepository(proxyIsolationRepo)
+	svc.SetUpstreamClientEvictor(upstreamClientEvictor)
+	return svc
+}
+
+// ProvideAdminService wires Antigravity privacy, strict proxy isolation, and upstream client eviction
+// into AdminService while keeping NewAdminService compatible with existing tests.
+func ProvideAdminService(
+	cfg *config.Config,
+	userRepo UserRepository,
+	groupRepo AdminGroupRepository,
+	accountRepo AdminAccountRepository,
+	proxyRepo ProxyRepository,
+	apiKeyRepo APIKeyRepository,
+	redeemCodeRepo RedeemCodeRepository,
+	userGroupRateRepo UserGroupRateRepository,
+	userRPMCache UserRPMCache,
+	billingCacheService *BillingCacheService,
+	proxyProber ProxyExitInfoProber,
+	proxyLatencyCache ProxyLatencyCache,
+	authCacheInvalidator APIKeyAuthCacheInvalidator,
+	entClient *dbent.Client,
+	settingService *SettingService,
+	defaultSubAssigner DefaultSubscriptionAssigner,
+	userSubRepo UserSubscriptionRepository,
+	privacyClientFactory PrivacyClientFactory,
+	runtimeBlocker AccountRuntimeBlocker,
+	affiliateService *AffiliateService,
+	compositeRouteRepo CompositeModelRouteRepository,
+	compositeResolver *CompositeRouteResolver,
+	channelCacheInvalidator ChannelCacheInvalidator,
+	billingService *BillingService,
+	userPlatformQuotaRepo UserPlatformQuotaRepository,
+	antigravityPrivacyService *AntigravityPrivacyService,
+	proxyIsolationRepo ProxyIsolationRepository,
+	upstreamClientEvictor UpstreamClientEvictor,
+) AdminService {
+	svc := NewAdminService(
+		cfg,
+		userRepo,
+		groupRepo,
+		accountRepo,
+		proxyRepo,
+		apiKeyRepo,
+		redeemCodeRepo,
+		userGroupRateRepo,
+		userRPMCache,
+		billingCacheService,
+		proxyProber,
+		proxyLatencyCache,
+		authCacheInvalidator,
+		entClient,
+		settingService,
+		defaultSubAssigner,
+		userSubRepo,
+		privacyClientFactory,
+		runtimeBlocker,
+		affiliateService,
+		compositeRouteRepo,
+		compositeResolver,
+		channelCacheInvalidator,
+		billingService,
+		userPlatformQuotaRepo,
+	)
+	if impl, ok := svc.(*adminServiceImpl); ok {
+		impl.SetAntigravityPrivacyService(antigravityPrivacyService)
+		impl.SetProxyIsolationRepository(proxyIsolationRepo)
+		impl.SetUpstreamClientEvictor(upstreamClientEvictor)
+	}
+	return svc
 }

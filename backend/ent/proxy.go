@@ -45,6 +45,18 @@ type Proxy struct {
 	BackupProxyID *int64 `json:"backup_proxy_id,omitempty"`
 	// Days before expiry to flag as expiring-soon (per proxy).
 	ExpiryWarnDays int `json:"expiry_warn_days,omitempty"`
+	// Autonomous System Number (e.g. AS15169) for subnet/ASN isolation.
+	Asn *string `json:"asn,omitempty"`
+	// Proxy egress subnet CIDR for anti-correlation isolation.
+	SubnetCidr *string `json:"subnet_cidr,omitempty"`
+	// Proxy pool role: active | standby_clean | quarantined.
+	PoolRole string `json:"pool_role,omitempty"`
+	// Maximum non-deleted accounts allowed to bind to this proxy (1 for strict 1:1 isolation).
+	MaxAccounts int `json:"max_accounts,omitempty"`
+	// Quarantine expiration timestamp (NULL means not time-quarantined).
+	QuarantinedUntil *time.Time `json:"quarantined_until,omitempty"`
+	// Reason this proxy was quarantined.
+	QuarantineReason *string `json:"quarantine_reason,omitempty"`
 	// Edges holds the relations/edges for other nodes in the graph.
 	// The values are being populated by the ProxyQuery when eager-loading is set.
 	Edges        ProxyEdges `json:"edges"`
@@ -98,11 +110,11 @@ func (*Proxy) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
-		case proxy.FieldID, proxy.FieldPort, proxy.FieldBackupProxyID, proxy.FieldExpiryWarnDays:
+		case proxy.FieldID, proxy.FieldPort, proxy.FieldBackupProxyID, proxy.FieldExpiryWarnDays, proxy.FieldMaxAccounts:
 			values[i] = new(sql.NullInt64)
-		case proxy.FieldName, proxy.FieldProtocol, proxy.FieldHost, proxy.FieldUsername, proxy.FieldPassword, proxy.FieldStatus, proxy.FieldFallbackMode:
+		case proxy.FieldName, proxy.FieldProtocol, proxy.FieldHost, proxy.FieldUsername, proxy.FieldPassword, proxy.FieldStatus, proxy.FieldFallbackMode, proxy.FieldAsn, proxy.FieldSubnetCidr, proxy.FieldPoolRole, proxy.FieldQuarantineReason:
 			values[i] = new(sql.NullString)
-		case proxy.FieldCreatedAt, proxy.FieldUpdatedAt, proxy.FieldDeletedAt, proxy.FieldExpiresAt:
+		case proxy.FieldCreatedAt, proxy.FieldUpdatedAt, proxy.FieldDeletedAt, proxy.FieldExpiresAt, proxy.FieldQuarantinedUntil:
 			values[i] = new(sql.NullTime)
 		default:
 			values[i] = new(sql.UnknownType)
@@ -214,6 +226,46 @@ func (_m *Proxy) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.ExpiryWarnDays = int(value.Int64)
 			}
+		case proxy.FieldAsn:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field asn", values[i])
+			} else if value.Valid {
+				_m.Asn = new(string)
+				*_m.Asn = value.String
+			}
+		case proxy.FieldSubnetCidr:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field subnet_cidr", values[i])
+			} else if value.Valid {
+				_m.SubnetCidr = new(string)
+				*_m.SubnetCidr = value.String
+			}
+		case proxy.FieldPoolRole:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field pool_role", values[i])
+			} else if value.Valid {
+				_m.PoolRole = value.String
+			}
+		case proxy.FieldMaxAccounts:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field max_accounts", values[i])
+			} else if value.Valid {
+				_m.MaxAccounts = int(value.Int64)
+			}
+		case proxy.FieldQuarantinedUntil:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field quarantined_until", values[i])
+			} else if value.Valid {
+				_m.QuarantinedUntil = new(time.Time)
+				*_m.QuarantinedUntil = value.Time
+			}
+		case proxy.FieldQuarantineReason:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field quarantine_reason", values[i])
+			} else if value.Valid {
+				_m.QuarantineReason = new(string)
+				*_m.QuarantineReason = value.String
+			}
 		default:
 			_m.selectValues.Set(columns[i], values[i])
 		}
@@ -316,6 +368,32 @@ func (_m *Proxy) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("expiry_warn_days=")
 	builder.WriteString(fmt.Sprintf("%v", _m.ExpiryWarnDays))
+	builder.WriteString(", ")
+	if v := _m.Asn; v != nil {
+		builder.WriteString("asn=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	if v := _m.SubnetCidr; v != nil {
+		builder.WriteString("subnet_cidr=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	builder.WriteString("pool_role=")
+	builder.WriteString(_m.PoolRole)
+	builder.WriteString(", ")
+	builder.WriteString("max_accounts=")
+	builder.WriteString(fmt.Sprintf("%v", _m.MaxAccounts))
+	builder.WriteString(", ")
+	if v := _m.QuarantinedUntil; v != nil {
+		builder.WriteString("quarantined_until=")
+		builder.WriteString(v.Format(time.ANSIC))
+	}
+	builder.WriteString(", ")
+	if v := _m.QuarantineReason; v != nil {
+		builder.WriteString("quarantine_reason=")
+		builder.WriteString(*v)
+	}
 	builder.WriteByte(')')
 	return builder.String()
 }

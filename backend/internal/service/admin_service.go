@@ -731,6 +731,12 @@ type adminServiceImpl struct {
 	userPlatformQuotaRepo UserPlatformQuotaRepository
 	// 分组平台变更后用来失效渠道缓存；可为 nil（缓存会在 TTL 到期后自然重建）
 	channelCacheInvalidator ChannelCacheInvalidator
+	// Antigravity 隐私设置服务（走 HTTPUpstream.DoWithTLS + 严格代理隔离）
+	antigravityPrivacyService *AntigravityPrivacyService
+	// 严格代理 1:1 隔离仓储（可为 nil；未注入时回退尝试 proxyRepo.(ProxyIsolationRepository)）
+	proxyIsolationRepo ProxyIsolationRepository
+	// 代理/指纹变更后主动驱逐上游连接池（可为 nil）
+	upstreamClientEvictor UpstreamClientEvictor
 }
 
 // ChannelCacheInvalidator 失效渠道缓存。
@@ -807,4 +813,56 @@ func NewAdminService(
 		channelCacheInvalidator: channelCacheInvalidator,
 		userPlatformQuotaRepo:   userPlatformQuotaRepo,
 	}
+}
+
+func (s *adminServiceImpl) SetAntigravityPrivacyService(svc *AntigravityPrivacyService) {
+	s.antigravityPrivacyService = svc
+}
+
+func (s *adminServiceImpl) SetProxyIsolationRepository(repo ProxyIsolationRepository) {
+	s.proxyIsolationRepo = repo
+}
+
+func (s *adminServiceImpl) SetUpstreamClientEvictor(evictor UpstreamClientEvictor) {
+	s.upstreamClientEvictor = evictor
+}
+
+func (s *adminServiceImpl) proxyIsolationRepository() ProxyIsolationRepository {
+	if s.proxyIsolationRepo != nil {
+		return s.proxyIsolationRepo
+	}
+	if iso, ok := s.proxyRepo.(ProxyIsolationRepository); ok {
+		return iso
+	}
+	return nil
+}
+
+func (s *adminServiceImpl) ensureStrictProxyCapacity(ctx context.Context, platform, accountType string, proxyID *int64, excludeAccountID int64) error {
+	if proxyID == nil || *proxyID <= 0 {
+		return nil
+	}
+	if !IsStrictProxyAccount(platform, accountType) {
+		return nil
+	}
+	iso := s.proxyIsolationRepository()
+	if iso == nil {
+		return nil
+	}
+	return iso.EnsureProxyCapacity(ctx, *proxyID, excludeAccountID)
+}
+
+func (s *adminServiceImpl) evictUpstreamClient(accountID int64) {
+	if s.upstreamClientEvictor != nil && accountID > 0 {
+		s.upstreamClientEvictor.EvictAccountClient(accountID)
+	}
+}
+
+func equalInt64Ptr(a, b *int64) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
 }

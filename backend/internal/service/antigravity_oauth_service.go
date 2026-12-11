@@ -2,24 +2,51 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 )
 
 type AntigravityOAuthService struct {
-	sessionStore *antigravity.SessionStore
-	proxyRepo    ProxyRepository
+	sessionStore        *antigravity.SessionStore
+	proxyRepo           ProxyRepository
+	httpUpstream        HTTPUpstream
+	tlsFPProfileService *TLSFingerprintProfileService
+	privacyService      *AntigravityPrivacyService
+	cfg                 *config.Config
 }
 
-func NewAntigravityOAuthService(proxyRepo ProxyRepository) *AntigravityOAuthService {
+func NewAntigravityOAuthService(
+	proxyRepo ProxyRepository,
+	httpUpstream HTTPUpstream,
+	tlsFPProfileService *TLSFingerprintProfileService,
+	privacyService *AntigravityPrivacyService,
+	cfg *config.Config,
+) *AntigravityOAuthService {
 	return &AntigravityOAuthService{
-		sessionStore: antigravity.NewSessionStore(),
-		proxyRepo:    proxyRepo,
+		sessionStore:        antigravity.NewSessionStore(),
+		proxyRepo:           proxyRepo,
+		httpUpstream:        httpUpstream,
+		tlsFPProfileService: tlsFPProfileService,
+		privacyService:      privacyService,
+		cfg:                 cfg,
 	}
+}
+
+func (s *AntigravityOAuthService) newUpstreamClient(account *Account, proxyURL string) (*antigravity.Client, error) {
+	return newAntigravityUpstreamClient(s.httpUpstream, s.tlsFPProfileService, s.cfg, account, proxyURL, "oauth")
+}
+
+func (s *AntigravityOAuthService) setPrivacy(ctx context.Context, account *Account, accessToken, projectID, proxyURL string) string {
+	if s.privacyService != nil {
+		return s.privacyService.SetPrivacy(ctx, account, accessToken, projectID, proxyURL)
+	}
+	return setAntigravityPrivacyWithDeps(ctx, s.httpUpstream, s.tlsFPProfileService, s.cfg, account, accessToken, projectID, proxyURL)
 }
 
 // AntigravityAuthURLResult is the result of generating an authorization URL
@@ -46,12 +73,9 @@ func (s *AntigravityOAuthService) GenerateAuthURL(ctx context.Context, proxyID *
 		return nil, fmt.Errorf("生成 session_id 失败: %w", err)
 	}
 
-	var proxyURL string
-	if proxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyURL, err := resolveStrictProxyURL(ctx, s.proxyRepo, proxyID, time.Now())
+	if err != nil {
+		return nil, err
 	}
 
 	session := &antigravity.OAuthSession{
@@ -105,16 +129,17 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
 		return nil, fmt.Errorf("state 无效")
 	}
 
-	// 确定代理 URL
+	// 确定代理 URL（fail-closed：显式指定 proxyID 但代理不可用时绝不回退直连）
 	proxyURL := session.ProxyURL
 	if input.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *input.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
+		resolvedProxyURL, err := resolveStrictProxyURL(ctx, s.proxyRepo, input.ProxyID, time.Now())
+		if err != nil {
+			return nil, err
 		}
+		proxyURL = resolvedProxyURL
 	}
 
-	client, err := antigravity.NewClient(proxyURL)
+	client, err := s.newUpstreamClient(nil, proxyURL)
 	if err != nil {
 		return nil, fmt.Errorf("create antigravity client failed: %w", err)
 	}
@@ -148,7 +173,7 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
 	}
 
 	// 获取 project_id + plan_type（部分账户类型可能没有），失败时重试
-	loadResult, loadErr := s.loadProjectIDWithRetry(ctx, tokenResp.AccessToken, proxyURL, 3)
+	loadResult, loadErr := s.loadProjectIDWithRetry(ctx, nil, tokenResp.AccessToken, proxyURL, 3)
 	if loadErr != nil {
 		fmt.Printf("[AntigravityOAuth] 警告: 获取 project_id 失败（重试后）: %v\n", loadErr)
 		result.ProjectIDMissing = true
@@ -161,7 +186,7 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
 	}
 
 	// 令牌刚获取，立即设置隐私（不依赖后续账号创建流程）
-	result.PrivacyMode = setAntigravityPrivacy(ctx, result.AccessToken, result.ProjectID, proxyURL)
+	result.PrivacyMode = s.setPrivacy(ctx, nil, result.AccessToken, result.ProjectID, proxyURL)
 
 	return result, nil
 }
@@ -170,6 +195,10 @@ const antigravityOAuthExpirySkew = 5 * time.Minute
 
 // RefreshToken 刷新 token
 func (s *AntigravityOAuthService) RefreshToken(ctx context.Context, refreshToken, proxyURL string) (*AntigravityTokenInfo, error) {
+	return s.refreshTokenForAccount(ctx, nil, refreshToken, proxyURL)
+}
+
+func (s *AntigravityOAuthService) refreshTokenForAccount(ctx context.Context, account *Account, refreshToken, proxyURL string) (*AntigravityTokenInfo, error) {
 	var lastErr error
 
 	for attempt := 0; attempt <= 3; attempt++ {
@@ -181,7 +210,7 @@ func (s *AntigravityOAuthService) RefreshToken(ctx context.Context, refreshToken
 			time.Sleep(backoff)
 		}
 
-		client, err := antigravity.NewClient(proxyURL)
+		client, err := s.newUpstreamClient(account, proxyURL)
 		if err != nil {
 			return nil, fmt.Errorf("create antigravity client failed: %w", err)
 		}
@@ -200,6 +229,9 @@ func (s *AntigravityOAuthService) RefreshToken(ctx context.Context, refreshToken
 			}, nil
 		}
 
+		if errors.Is(err, ErrDirectEgressBlocked) || errors.Is(err, ErrProxyRequiredOrUnavailable) || errors.Is(err, antigravity.ErrClientNotConfigured) {
+			return nil, err
+		}
 		if isNonRetryableAntigravityOAuthError(err) {
 			return nil, err
 		}
@@ -215,12 +247,9 @@ func (s *AntigravityOAuthService) RefreshToken(ctx context.Context, refreshToken
 
 // ValidateRefreshToken 用 refresh token 验证并获取完整的 token 信息（含 email 和 project_id）
 func (s *AntigravityOAuthService) ValidateRefreshToken(ctx context.Context, refreshToken string, proxyID *int64) (*AntigravityTokenInfo, error) {
-	var proxyURL string
-	if proxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyURL, err := resolveStrictProxyURL(ctx, s.proxyRepo, proxyID, time.Now())
+	if err != nil {
+		return nil, err
 	}
 
 	// 刷新 token
@@ -230,7 +259,7 @@ func (s *AntigravityOAuthService) ValidateRefreshToken(ctx context.Context, refr
 	}
 
 	// 获取用户信息（email）
-	client, err := antigravity.NewClient(proxyURL)
+	client, err := s.newUpstreamClient(nil, proxyURL)
 	if err != nil {
 		return nil, fmt.Errorf("create antigravity client failed: %w", err)
 	}
@@ -242,7 +271,7 @@ func (s *AntigravityOAuthService) ValidateRefreshToken(ctx context.Context, refr
 	}
 
 	// 获取 project_id + plan_type（容错，失败不阻塞）
-	loadResult, loadErr := s.loadProjectIDWithRetry(ctx, tokenInfo.AccessToken, proxyURL, 3)
+	loadResult, loadErr := s.loadProjectIDWithRetry(ctx, nil, tokenInfo.AccessToken, proxyURL, 3)
 	if loadErr != nil {
 		fmt.Printf("[AntigravityOAuth] 警告: 获取 project_id 失败（重试后）: %v\n", loadErr)
 		tokenInfo.ProjectIDMissing = true
@@ -255,7 +284,7 @@ func (s *AntigravityOAuthService) ValidateRefreshToken(ctx context.Context, refr
 	}
 
 	// 令牌刚获取，立即设置隐私
-	tokenInfo.PrivacyMode = setAntigravityPrivacy(ctx, tokenInfo.AccessToken, tokenInfo.ProjectID, proxyURL)
+	tokenInfo.PrivacyMode = s.setPrivacy(ctx, nil, tokenInfo.AccessToken, tokenInfo.ProjectID, proxyURL)
 
 	return tokenInfo, nil
 }
@@ -287,15 +316,12 @@ func (s *AntigravityOAuthService) RefreshAccountToken(ctx context.Context, accou
 		return nil, fmt.Errorf("无可用的 refresh_token")
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *account.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyURL, err := resolveStrictProxyURL(ctx, s.proxyRepo, account.ProxyID, time.Now())
+	if err != nil {
+		return nil, err
 	}
 
-	tokenInfo, err := s.RefreshToken(ctx, refreshToken, proxyURL)
+	tokenInfo, err := s.refreshTokenForAccount(ctx, account, refreshToken, proxyURL)
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +334,7 @@ func (s *AntigravityOAuthService) RefreshAccountToken(ctx context.Context, accou
 
 	// 每次刷新都调用 LoadCodeAssist 获取 project_id + plan_type，失败时重试
 	existingProjectID := strings.TrimSpace(account.GetCredential("project_id"))
-	loadResult, loadErr := s.loadProjectIDWithRetry(ctx, tokenInfo.AccessToken, proxyURL, 3)
+	loadResult, loadErr := s.loadProjectIDWithRetry(ctx, account, tokenInfo.AccessToken, proxyURL, 3)
 
 	if loadErr != nil {
 		tokenInfo.ProjectID = existingProjectID
@@ -336,7 +362,7 @@ type loadCodeAssistResult struct {
 }
 
 // loadProjectIDWithRetry 带重试机制获取 project_id，同时从响应中提取 plan_type。
-func (s *AntigravityOAuthService) loadProjectIDWithRetry(ctx context.Context, accessToken, proxyURL string, maxRetries int) (*loadCodeAssistResult, error) {
+func (s *AntigravityOAuthService) loadProjectIDWithRetry(ctx context.Context, account *Account, accessToken, proxyURL string, maxRetries int) (*loadCodeAssistResult, error) {
 	var lastErr error
 	var lastSubscription *AntigravitySubscriptionResult
 
@@ -349,11 +375,14 @@ func (s *AntigravityOAuthService) loadProjectIDWithRetry(ctx context.Context, ac
 			time.Sleep(backoff)
 		}
 
-		client, err := antigravity.NewClient(proxyURL)
+		client, err := s.newUpstreamClient(account, proxyURL)
 		if err != nil {
 			return nil, fmt.Errorf("create antigravity client failed: %w", err)
 		}
 		loadResp, loadRaw, err := client.LoadCodeAssist(ctx, accessToken)
+		if errors.Is(err, ErrDirectEgressBlocked) || errors.Is(err, ErrProxyRequiredOrUnavailable) || errors.Is(err, antigravity.ErrClientNotConfigured) {
+			return nil, err
+		}
 
 		if loadResp != nil {
 			sub := NormalizeAntigravitySubscription(loadResp)
@@ -443,14 +472,11 @@ func resolveDefaultTierID(loadRaw map[string]any) string {
 
 // FillProjectID 仅获取 project_id，不刷新 OAuth token
 func (s *AntigravityOAuthService) FillProjectID(ctx context.Context, account *Account, accessToken string) (string, error) {
-	var proxyURL string
-	if account.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *account.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyURL, err := resolveStrictProxyURL(ctx, s.proxyRepo, account.ProxyID, time.Now())
+	if err != nil {
+		return "", err
 	}
-	result, err := s.loadProjectIDWithRetry(ctx, accessToken, proxyURL, 3)
+	result, err := s.loadProjectIDWithRetry(ctx, account, accessToken, proxyURL, 3)
 	if result != nil {
 		return result.ProjectID, err
 	}

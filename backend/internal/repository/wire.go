@@ -76,6 +76,7 @@ var ProviderSet = wire.NewSet(
 	NewScheduledTestPlanRepository,   // 定时测试计划仓储
 	NewScheduledTestResultRepository, // 定时测试结果仓储
 	NewProxyRepository,
+	ProvideProxyIsolationRepository,
 	NewRedeemCodeRepository,
 	NewPromoCodeRepository,
 	NewAnnouncementRepository,
@@ -164,6 +165,7 @@ var ProviderSet = wire.NewSet(
 	NewClaudeUsageFetcher,
 	NewClaudeOAuthClient,
 	NewHTTPUpstream,
+	ProvideUpstreamClientEvictor,
 	NewOpenAIOAuthClient,
 	NewOpenAIReferralClient,
 	NewGrokOAuthClient,
@@ -234,4 +236,26 @@ func ProvideSQLDB(client *ent.Client) (*sql.DB, error) {
 // 提供：*redis.Client
 func ProvideRedis(cfg *config.Config) *redis.Client {
 	return InitRedis(cfg)
+}
+
+type noopUpstreamClientEvictor struct{}
+
+func (noopUpstreamClientEvictor) EvictAccountClient(int64) {}
+
+// ProvideUpstreamClientEvictor exposes account-level upstream HTTP client eviction
+// from the concrete HTTPUpstream implementation without expanding the HTTPUpstream interface.
+func ProvideUpstreamClientEvictor(u service.HTTPUpstream) service.UpstreamClientEvictor {
+	if evictor, ok := u.(service.UpstreamClientEvictor); ok {
+		return evictor
+	}
+	return noopUpstreamClientEvictor{}
+}
+
+// ProvideProxyIsolationRepository exposes strict 1:1 proxy isolation operations
+// from the concrete ProxyRepository implementation without expanding ProxyRepository.
+func ProvideProxyIsolationRepository(r service.ProxyRepository) service.ProxyIsolationRepository {
+	if iso, ok := r.(service.ProxyIsolationRepository); ok {
+		return iso
+	}
+	return nil
 }

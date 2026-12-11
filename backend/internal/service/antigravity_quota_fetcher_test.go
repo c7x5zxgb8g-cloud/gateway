@@ -438,7 +438,7 @@ func TestFetchQuotaUsesConfiguredModelsListBodyLimit(t *testing.T) {
 
 	cfg := &config.Config{}
 	cfg.Gateway.ModelsListReadMaxBytes = 8
-	fetcher := NewAntigravityQuotaFetcher(nil, cfg)
+	fetcher := NewAntigravityQuotaFetcher(nil, cfg, testDefaultClientHTTPUpstream{}, nil)
 	_, err := fetcher.FetchQuota(context.Background(), &Account{
 		Platform: PlatformAntigravity,
 		Type:     AccountTypeOAuth,
@@ -659,7 +659,7 @@ func TestFetchQuota_QueriesForwardEndpoint(t *testing.T) {
 			antigravity.BaseURLs = []string{prodServer.URL, dailyServer.URL}
 			antigravity.DefaultURLAvailability = antigravity.NewURLAvailability(time.Minute)
 
-			fetcher := NewAntigravityQuotaFetcher(nil, &config.Config{})
+			fetcher := NewAntigravityQuotaFetcher(nil, &config.Config{}, testDefaultClientHTTPUpstream{}, nil)
 			res, err := fetcher.FetchQuota(context.Background(), &Account{
 				ID:       80,
 				Platform: PlatformAntigravity,
@@ -719,7 +719,7 @@ func TestFetchQuota_PaidAccountDoesNotFallbackToProdQuotaOnDailyFailure(t *testi
 	antigravity.BaseURLs = []string{prodServer.URL, dailyServer.URL}
 	antigravity.DefaultURLAvailability = antigravity.NewURLAvailability(time.Minute)
 
-	fetcher := NewAntigravityQuotaFetcher(nil, &config.Config{})
+	fetcher := NewAntigravityQuotaFetcher(nil, &config.Config{}, testDefaultClientHTTPUpstream{}, nil)
 	_, err := fetcher.FetchQuota(context.Background(), &Account{
 		ID:       77,
 		Platform: PlatformAntigravity,

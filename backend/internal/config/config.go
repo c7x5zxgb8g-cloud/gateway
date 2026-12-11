@@ -1100,6 +1100,9 @@ type GatewayConfig struct {
 	GeminiCachedContentMaxTTLSeconds int `mapstructure:"gemini_cached_content_max_ttl_seconds"`
 	// ConnectionPoolIsolation: 上游连接池隔离策略（proxy/account/account_proxy）
 	ConnectionPoolIsolation string `mapstructure:"connection_pool_isolation"`
+	// StrictProxyPlatforms: 强制代理出站的平台列表（空代理 URL 时 fail-closed 拒绝直连，并强制 account_proxy 隔离）。
+	// 默认 ["antigravity", "gemini"]。
+	StrictProxyPlatforms []string `mapstructure:"strict_proxy_platforms" yaml:"strict_proxy_platforms"`
 	// ForceCodexCLI: 强制将 OpenAI `/v1/responses` 请求按 Codex CLI 处理。
 	// 用于网关未透传/改写 User-Agent 时的兼容兜底（默认关闭，避免影响其他客户端）。
 	ForceCodexCLI bool `mapstructure:"force_codex_cli"`
@@ -1147,6 +1150,7 @@ type GatewayConfig struct {
 	// MaxIdleConns: 所有主机的最大空闲连接总数
 	MaxIdleConns int `mapstructure:"max_idle_conns"`
 	// MaxIdleConnsPerHost: 每个主机的最大空闲连接数（关键参数，影响连接复用率）
+	// 500+ 账号规模在 account_proxy 隔离模式下按账号并发自动收窄（严格代理平台无并发上限时默认 <=4），避免单机 FD 膨胀。
 	MaxIdleConnsPerHost int `mapstructure:"max_idle_conns_per_host"`
 	// MaxConnsPerHost: 每个主机的最大连接数（包括活跃+空闲），0表示无限制
 	MaxConnsPerHost int `mapstructure:"max_conns_per_host"`
@@ -1155,7 +1159,7 @@ type GatewayConfig struct {
 	// MaxUpstreamClients: 上游连接池客户端最大缓存数量
 	// 当使用连接池隔离策略时，系统会为不同的账户/代理组合创建独立的 HTTP 客户端
 	// 此参数限制缓存的客户端数量，超出后会淘汰最久未使用的客户端
-	// 建议值：预估的活跃账户数 * 1.2（留有余量）
+	// 建议值：500+ 账号规模建议 >= 1024（默认 5000），约为活跃账户数 * 1.2 以上
 	MaxUpstreamClients int `mapstructure:"max_upstream_clients"`
 	// ClientIdleTTLSeconds: 上游连接池客户端空闲回收阈值（秒）
 	// 超过此时间未使用的客户端会被标记为可回收
@@ -2053,6 +2057,7 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	cfg.OIDC.ValidateIDTokenExplicit = hasExplicitConfigOrEnv("oidc_connect.validate_id_token", "OIDC_CONNECT_VALIDATE_ID_TOKEN")
 	cfg.Dashboard.KeyPrefix = strings.TrimSpace(cfg.Dashboard.KeyPrefix)
 	cfg.CORS.AllowedOrigins = normalizeStringSlice(cfg.CORS.AllowedOrigins)
+	cfg.Gateway.StrictProxyPlatforms = normalizeStrictProxyPlatforms(cfg.Gateway.StrictProxyPlatforms)
 	cfg.Security.ResponseHeaders.AdditionalAllowed = normalizeStringSlice(cfg.Security.ResponseHeaders.AdditionalAllowed)
 	cfg.Security.ResponseHeaders.ForceRemove = normalizeStringSlice(cfg.Security.ResponseHeaders.ForceRemove)
 	cfg.Security.CSP.Policy = strings.TrimSpace(cfg.Security.CSP.Policy)
@@ -2676,6 +2681,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.gemini_debug_response_headers", false)
 	viper.SetDefault("gateway.gemini_cached_content_max_ttl_seconds", 86400)
 	viper.SetDefault("gateway.connection_pool_isolation", ConnectionPoolIsolationAccountProxy)
+	viper.SetDefault("gateway.strict_proxy_platforms", []string{"antigravity", "gemini"})
 	// HTTP 上游连接池配置（针对 5000+ 并发用户优化）
 	viper.SetDefault("gateway.max_idle_conns", 2560)          // 最大空闲连接总数（高并发场景可调大）
 	viper.SetDefault("gateway.max_idle_conns_per_host", 120)  // 每主机最大空闲连接（HTTP/2 场景默认）
@@ -3945,6 +3951,52 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("dingtalk_connect: %w", err)
 	}
 	return nil
+}
+
+// IsStrictProxyPlatform reports whether outbound upstream traffic for platform
+// must use a configured proxy (fail-closed on empty proxy URL).
+func (g GatewayConfig) IsStrictProxyPlatform(platform string) bool {
+	target := strings.ToLower(strings.TrimSpace(platform))
+	if target == "" {
+		return false
+	}
+	for _, p := range g.StrictProxyPlatforms {
+		if strings.ToLower(strings.TrimSpace(p)) == target {
+			return true
+		}
+	}
+	return false
+}
+
+// IsStrictProxyPlatform reports whether outbound upstream traffic for platform
+// must use a configured proxy (fail-closed on empty proxy URL).
+func (c *Config) IsStrictProxyPlatform(platform string) bool {
+	if c == nil {
+		return false
+	}
+	return c.Gateway.IsStrictProxyPlatform(platform)
+}
+
+func normalizeStrictProxyPlatforms(values []string) []string {
+	if len(values) == 0 {
+		return values
+	}
+	seen := make(map[string]struct{}, len(values))
+	normalized := make([]string, 0, len(values))
+	for _, raw := range values {
+		for _, part := range strings.Split(raw, ",") {
+			p := strings.ToLower(strings.TrimSpace(part))
+			if p == "" {
+				continue
+			}
+			if _, ok := seen[p]; ok {
+				continue
+			}
+			seen[p] = struct{}{}
+			normalized = append(normalized, p)
+		}
+	}
+	return normalized
 }
 
 func normalizeStringSlice(values []string) []string {

@@ -247,6 +247,121 @@ func (_u *ProxyUpdate) AddExpiryWarnDays(v int) *ProxyUpdate {
 	return _u
 }
 
+// SetAsn sets the "asn" field.
+func (_u *ProxyUpdate) SetAsn(v string) *ProxyUpdate {
+	_u.mutation.SetAsn(v)
+	return _u
+}
+
+// SetNillableAsn sets the "asn" field if the given value is not nil.
+func (_u *ProxyUpdate) SetNillableAsn(v *string) *ProxyUpdate {
+	if v != nil {
+		_u.SetAsn(*v)
+	}
+	return _u
+}
+
+// ClearAsn clears the value of the "asn" field.
+func (_u *ProxyUpdate) ClearAsn() *ProxyUpdate {
+	_u.mutation.ClearAsn()
+	return _u
+}
+
+// SetSubnetCidr sets the "subnet_cidr" field.
+func (_u *ProxyUpdate) SetSubnetCidr(v string) *ProxyUpdate {
+	_u.mutation.SetSubnetCidr(v)
+	return _u
+}
+
+// SetNillableSubnetCidr sets the "subnet_cidr" field if the given value is not nil.
+func (_u *ProxyUpdate) SetNillableSubnetCidr(v *string) *ProxyUpdate {
+	if v != nil {
+		_u.SetSubnetCidr(*v)
+	}
+	return _u
+}
+
+// ClearSubnetCidr clears the value of the "subnet_cidr" field.
+func (_u *ProxyUpdate) ClearSubnetCidr() *ProxyUpdate {
+	_u.mutation.ClearSubnetCidr()
+	return _u
+}
+
+// SetPoolRole sets the "pool_role" field.
+func (_u *ProxyUpdate) SetPoolRole(v string) *ProxyUpdate {
+	_u.mutation.SetPoolRole(v)
+	return _u
+}
+
+// SetNillablePoolRole sets the "pool_role" field if the given value is not nil.
+func (_u *ProxyUpdate) SetNillablePoolRole(v *string) *ProxyUpdate {
+	if v != nil {
+		_u.SetPoolRole(*v)
+	}
+	return _u
+}
+
+// SetMaxAccounts sets the "max_accounts" field.
+func (_u *ProxyUpdate) SetMaxAccounts(v int) *ProxyUpdate {
+	_u.mutation.ResetMaxAccounts()
+	_u.mutation.SetMaxAccounts(v)
+	return _u
+}
+
+// SetNillableMaxAccounts sets the "max_accounts" field if the given value is not nil.
+func (_u *ProxyUpdate) SetNillableMaxAccounts(v *int) *ProxyUpdate {
+	if v != nil {
+		_u.SetMaxAccounts(*v)
+	}
+	return _u
+}
+
+// AddMaxAccounts adds value to the "max_accounts" field.
+func (_u *ProxyUpdate) AddMaxAccounts(v int) *ProxyUpdate {
+	_u.mutation.AddMaxAccounts(v)
+	return _u
+}
+
+// SetQuarantinedUntil sets the "quarantined_until" field.
+func (_u *ProxyUpdate) SetQuarantinedUntil(v time.Time) *ProxyUpdate {
+	_u.mutation.SetQuarantinedUntil(v)
+	return _u
+}
+
+// SetNillableQuarantinedUntil sets the "quarantined_until" field if the given value is not nil.
+func (_u *ProxyUpdate) SetNillableQuarantinedUntil(v *time.Time) *ProxyUpdate {
+	if v != nil {
+		_u.SetQuarantinedUntil(*v)
+	}
+	return _u
+}
+
+// ClearQuarantinedUntil clears the value of the "quarantined_until" field.
+func (_u *ProxyUpdate) ClearQuarantinedUntil() *ProxyUpdate {
+	_u.mutation.ClearQuarantinedUntil()
+	return _u
+}
+
+// SetQuarantineReason sets the "quarantine_reason" field.
+func (_u *ProxyUpdate) SetQuarantineReason(v string) *ProxyUpdate {
+	_u.mutation.SetQuarantineReason(v)
+	return _u
+}
+
+// SetNillableQuarantineReason sets the "quarantine_reason" field if the given value is not nil.
+func (_u *ProxyUpdate) SetNillableQuarantineReason(v *string) *ProxyUpdate {
+	if v != nil {
+		_u.SetQuarantineReason(*v)
+	}
+	return _u
+}
+
+// ClearQuarantineReason clears the value of the "quarantine_reason" field.
+func (_u *ProxyUpdate) ClearQuarantineReason() *ProxyUpdate {
+	_u.mutation.ClearQuarantineReason()
+	return _u
+}
+
 // AddAccountIDs adds the "accounts" edge to the Account entity by IDs.
 func (_u *ProxyUpdate) AddAccountIDs(ids ...int64) *ProxyUpdate {
 	_u.mutation.AddAccountIDs(ids...)
@@ -414,6 +529,21 @@ func (_u *ProxyUpdate) check() error {
 			return &ValidationError{Name: "fallback_mode", err: fmt.Errorf(`ent: validator failed for field "Proxy.fallback_mode": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.Asn(); ok {
+		if err := proxy.AsnValidator(v); err != nil {
+			return &ValidationError{Name: "asn", err: fmt.Errorf(`ent: validator failed for field "Proxy.asn": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.SubnetCidr(); ok {
+		if err := proxy.SubnetCidrValidator(v); err != nil {
+			return &ValidationError{Name: "subnet_cidr", err: fmt.Errorf(`ent: validator failed for field "Proxy.subnet_cidr": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.PoolRole(); ok {
+		if err := proxy.PoolRoleValidator(v); err != nil {
+			return &ValidationError{Name: "pool_role", err: fmt.Errorf(`ent: validator failed for field "Proxy.pool_role": %w`, err)}
+		}
+	}
 	return nil
 }
 
@@ -482,6 +612,39 @@ func (_u *ProxyUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.AddedExpiryWarnDays(); ok {
 		_spec.AddField(proxy.FieldExpiryWarnDays, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.Asn(); ok {
+		_spec.SetField(proxy.FieldAsn, field.TypeString, value)
+	}
+	if _u.mutation.AsnCleared() {
+		_spec.ClearField(proxy.FieldAsn, field.TypeString)
+	}
+	if value, ok := _u.mutation.SubnetCidr(); ok {
+		_spec.SetField(proxy.FieldSubnetCidr, field.TypeString, value)
+	}
+	if _u.mutation.SubnetCidrCleared() {
+		_spec.ClearField(proxy.FieldSubnetCidr, field.TypeString)
+	}
+	if value, ok := _u.mutation.PoolRole(); ok {
+		_spec.SetField(proxy.FieldPoolRole, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.MaxAccounts(); ok {
+		_spec.SetField(proxy.FieldMaxAccounts, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedMaxAccounts(); ok {
+		_spec.AddField(proxy.FieldMaxAccounts, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.QuarantinedUntil(); ok {
+		_spec.SetField(proxy.FieldQuarantinedUntil, field.TypeTime, value)
+	}
+	if _u.mutation.QuarantinedUntilCleared() {
+		_spec.ClearField(proxy.FieldQuarantinedUntil, field.TypeTime)
+	}
+	if value, ok := _u.mutation.QuarantineReason(); ok {
+		_spec.SetField(proxy.FieldQuarantineReason, field.TypeString, value)
+	}
+	if _u.mutation.QuarantineReasonCleared() {
+		_spec.ClearField(proxy.FieldQuarantineReason, field.TypeString)
 	}
 	if _u.mutation.AccountsCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -840,6 +1003,121 @@ func (_u *ProxyUpdateOne) AddExpiryWarnDays(v int) *ProxyUpdateOne {
 	return _u
 }
 
+// SetAsn sets the "asn" field.
+func (_u *ProxyUpdateOne) SetAsn(v string) *ProxyUpdateOne {
+	_u.mutation.SetAsn(v)
+	return _u
+}
+
+// SetNillableAsn sets the "asn" field if the given value is not nil.
+func (_u *ProxyUpdateOne) SetNillableAsn(v *string) *ProxyUpdateOne {
+	if v != nil {
+		_u.SetAsn(*v)
+	}
+	return _u
+}
+
+// ClearAsn clears the value of the "asn" field.
+func (_u *ProxyUpdateOne) ClearAsn() *ProxyUpdateOne {
+	_u.mutation.ClearAsn()
+	return _u
+}
+
+// SetSubnetCidr sets the "subnet_cidr" field.
+func (_u *ProxyUpdateOne) SetSubnetCidr(v string) *ProxyUpdateOne {
+	_u.mutation.SetSubnetCidr(v)
+	return _u
+}
+
+// SetNillableSubnetCidr sets the "subnet_cidr" field if the given value is not nil.
+func (_u *ProxyUpdateOne) SetNillableSubnetCidr(v *string) *ProxyUpdateOne {
+	if v != nil {
+		_u.SetSubnetCidr(*v)
+	}
+	return _u
+}
+
+// ClearSubnetCidr clears the value of the "subnet_cidr" field.
+func (_u *ProxyUpdateOne) ClearSubnetCidr() *ProxyUpdateOne {
+	_u.mutation.ClearSubnetCidr()
+	return _u
+}
+
+// SetPoolRole sets the "pool_role" field.
+func (_u *ProxyUpdateOne) SetPoolRole(v string) *ProxyUpdateOne {
+	_u.mutation.SetPoolRole(v)
+	return _u
+}
+
+// SetNillablePoolRole sets the "pool_role" field if the given value is not nil.
+func (_u *ProxyUpdateOne) SetNillablePoolRole(v *string) *ProxyUpdateOne {
+	if v != nil {
+		_u.SetPoolRole(*v)
+	}
+	return _u
+}
+
+// SetMaxAccounts sets the "max_accounts" field.
+func (_u *ProxyUpdateOne) SetMaxAccounts(v int) *ProxyUpdateOne {
+	_u.mutation.ResetMaxAccounts()
+	_u.mutation.SetMaxAccounts(v)
+	return _u
+}
+
+// SetNillableMaxAccounts sets the "max_accounts" field if the given value is not nil.
+func (_u *ProxyUpdateOne) SetNillableMaxAccounts(v *int) *ProxyUpdateOne {
+	if v != nil {
+		_u.SetMaxAccounts(*v)
+	}
+	return _u
+}
+
+// AddMaxAccounts adds value to the "max_accounts" field.
+func (_u *ProxyUpdateOne) AddMaxAccounts(v int) *ProxyUpdateOne {
+	_u.mutation.AddMaxAccounts(v)
+	return _u
+}
+
+// SetQuarantinedUntil sets the "quarantined_until" field.
+func (_u *ProxyUpdateOne) SetQuarantinedUntil(v time.Time) *ProxyUpdateOne {
+	_u.mutation.SetQuarantinedUntil(v)
+	return _u
+}
+
+// SetNillableQuarantinedUntil sets the "quarantined_until" field if the given value is not nil.
+func (_u *ProxyUpdateOne) SetNillableQuarantinedUntil(v *time.Time) *ProxyUpdateOne {
+	if v != nil {
+		_u.SetQuarantinedUntil(*v)
+	}
+	return _u
+}
+
+// ClearQuarantinedUntil clears the value of the "quarantined_until" field.
+func (_u *ProxyUpdateOne) ClearQuarantinedUntil() *ProxyUpdateOne {
+	_u.mutation.ClearQuarantinedUntil()
+	return _u
+}
+
+// SetQuarantineReason sets the "quarantine_reason" field.
+func (_u *ProxyUpdateOne) SetQuarantineReason(v string) *ProxyUpdateOne {
+	_u.mutation.SetQuarantineReason(v)
+	return _u
+}
+
+// SetNillableQuarantineReason sets the "quarantine_reason" field if the given value is not nil.
+func (_u *ProxyUpdateOne) SetNillableQuarantineReason(v *string) *ProxyUpdateOne {
+	if v != nil {
+		_u.SetQuarantineReason(*v)
+	}
+	return _u
+}
+
+// ClearQuarantineReason clears the value of the "quarantine_reason" field.
+func (_u *ProxyUpdateOne) ClearQuarantineReason() *ProxyUpdateOne {
+	_u.mutation.ClearQuarantineReason()
+	return _u
+}
+
 // AddAccountIDs adds the "accounts" edge to the Account entity by IDs.
 func (_u *ProxyUpdateOne) AddAccountIDs(ids ...int64) *ProxyUpdateOne {
 	_u.mutation.AddAccountIDs(ids...)
@@ -1020,6 +1298,21 @@ func (_u *ProxyUpdateOne) check() error {
 			return &ValidationError{Name: "fallback_mode", err: fmt.Errorf(`ent: validator failed for field "Proxy.fallback_mode": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.Asn(); ok {
+		if err := proxy.AsnValidator(v); err != nil {
+			return &ValidationError{Name: "asn", err: fmt.Errorf(`ent: validator failed for field "Proxy.asn": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.SubnetCidr(); ok {
+		if err := proxy.SubnetCidrValidator(v); err != nil {
+			return &ValidationError{Name: "subnet_cidr", err: fmt.Errorf(`ent: validator failed for field "Proxy.subnet_cidr": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.PoolRole(); ok {
+		if err := proxy.PoolRoleValidator(v); err != nil {
+			return &ValidationError{Name: "pool_role", err: fmt.Errorf(`ent: validator failed for field "Proxy.pool_role": %w`, err)}
+		}
+	}
 	return nil
 }
 
@@ -1105,6 +1398,39 @@ func (_u *ProxyUpdateOne) sqlSave(ctx context.Context) (_node *Proxy, err error)
 	}
 	if value, ok := _u.mutation.AddedExpiryWarnDays(); ok {
 		_spec.AddField(proxy.FieldExpiryWarnDays, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.Asn(); ok {
+		_spec.SetField(proxy.FieldAsn, field.TypeString, value)
+	}
+	if _u.mutation.AsnCleared() {
+		_spec.ClearField(proxy.FieldAsn, field.TypeString)
+	}
+	if value, ok := _u.mutation.SubnetCidr(); ok {
+		_spec.SetField(proxy.FieldSubnetCidr, field.TypeString, value)
+	}
+	if _u.mutation.SubnetCidrCleared() {
+		_spec.ClearField(proxy.FieldSubnetCidr, field.TypeString)
+	}
+	if value, ok := _u.mutation.PoolRole(); ok {
+		_spec.SetField(proxy.FieldPoolRole, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.MaxAccounts(); ok {
+		_spec.SetField(proxy.FieldMaxAccounts, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedMaxAccounts(); ok {
+		_spec.AddField(proxy.FieldMaxAccounts, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.QuarantinedUntil(); ok {
+		_spec.SetField(proxy.FieldQuarantinedUntil, field.TypeTime, value)
+	}
+	if _u.mutation.QuarantinedUntilCleared() {
+		_spec.ClearField(proxy.FieldQuarantinedUntil, field.TypeTime)
+	}
+	if value, ok := _u.mutation.QuarantineReason(); ok {
+		_spec.SetField(proxy.FieldQuarantineReason, field.TypeString, value)
+	}
+	if _u.mutation.QuarantineReasonCleared() {
+		_spec.ClearField(proxy.FieldQuarantineReason, field.TypeString)
 	}
 	if _u.mutation.AccountsCleared() {
 		edge := &sqlgraph.EdgeSpec{

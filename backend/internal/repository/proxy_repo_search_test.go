@@ -20,6 +20,7 @@ func proxyColumns() []string {
 	return []string{
 		"id", "created_at", "updated_at", "deleted_at", "name", "protocol", "host", "port",
 		"username", "password", "status", "expires_at", "fallback_mode", "backup_proxy_id", "expiry_warn_days",
+		"asn", "subnet_cidr", "pool_role", "max_accounts", "quarantined_until", "quarantine_reason",
 	}
 }
 
@@ -59,6 +60,7 @@ func TestProxyRepoSearchByNameOrHostSQL(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows(proxyColumns()).AddRow(
 				int64(42), now, now, nil, "tokyo-node", "socks5", "192.168.1.50", 1080,
 				nil, nil, service.StatusActive, nil, service.FallbackModeNone, nil, 7,
+				nil, nil, service.ProxyPoolRoleActive, 1, nil, nil,
 			))
 
 		repo := newProxyRepositoryWithSQL(client, db)
@@ -93,6 +95,7 @@ func TestProxyRepoSearchByNameOrHostSQL(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows(proxyColumns()).AddRow(
 				int64(7), now, now, nil, "us-west", "http", "Proxy.Example.net", 8080,
 				nil, nil, service.StatusActive, nil, service.FallbackModeNone, nil, 7,
+				nil, nil, service.ProxyPoolRoleActive, 1, nil, nil,
 			))
 		mock.ExpectQuery("account_counts").
 			WillReturnRows(sqlmock.NewRows([]string{"proxy_id", "count"}).AddRow(int64(7), int64(3)))

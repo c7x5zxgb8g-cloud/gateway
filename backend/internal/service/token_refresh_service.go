@@ -66,9 +66,10 @@ type TokenRefreshService struct {
 	refreshAPI       *OAuthRefreshAPI // 统一刷新 API
 	runtimeBlocker   AccountRuntimeBlocker
 
-	// OpenAI privacy: 刷新成功后检查并设置 training opt-out
-	privacyClientFactory PrivacyClientFactory
-	proxyRepo            ProxyRepository
+	// OpenAI / Antigravity privacy: 刷新成功后检查并设置隐私
+	privacyClientFactory      PrivacyClientFactory
+	proxyRepo                 ProxyRepository
+	antigravityPrivacyService *AntigravityPrivacyService
 
 	stopCh        chan struct{}
 	stopOnce      sync.Once
@@ -168,6 +169,11 @@ func (s *TokenRefreshService) setCandidateAfterID(afterID int64) {
 func (s *TokenRefreshService) SetPrivacyDeps(factory PrivacyClientFactory, proxyRepo ProxyRepository) {
 	s.privacyClientFactory = factory
 	s.proxyRepo = proxyRepo
+}
+
+// SetAntigravityPrivacyService 注入 Antigravity 隐私设置服务（走 HTTPUpstream.DoWithTLS）
+func (s *TokenRefreshService) SetAntigravityPrivacyService(svc *AntigravityPrivacyService) {
+	s.antigravityPrivacyService = svc
 }
 
 // SetRefreshAPI 注入统一的 OAuth 刷新 API
@@ -1512,14 +1518,16 @@ func (s *TokenRefreshService) ensureAntigravityPrivacy(ctx context.Context, acco
 
 	projectID, _ := account.Credentials["project_id"].(string)
 
-	var proxyURL string
-	if account.ProxyID != nil && s.proxyRepo != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, err := resolveStrictProxyURL(ctx, s.proxyRepo, account.ProxyID, time.Now())
+	if err != nil {
+		slog.Warn("token_refresh.antigravity_privacy_proxy_unavailable",
+			"account_id", account.ID,
+			"error", err,
+		)
+		return
 	}
 
-	mode := setAntigravityPrivacy(ctx, token, projectID, proxyURL)
+	mode := s.antigravityPrivacyService.SetPrivacy(ctx, account, token, projectID, proxyURL)
 	if mode == "" {
 		return
 	}

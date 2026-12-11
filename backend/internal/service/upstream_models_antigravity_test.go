@@ -12,8 +12,38 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/stretchr/testify/require"
 )
+
+type testDefaultClientHTTPUpstream struct{}
+
+func (testDefaultClientHTTPUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	return http.DefaultClient.Do(req)
+}
+
+func (testDefaultClientHTTPUpstream) DoWithTLS(req *http.Request, _ string, _ int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return http.DefaultClient.Do(req)
+}
+
+type antigravitySyncRoutingUpstream struct {
+	antigravityHost string
+	registry        *httpUpstreamRecorder
+}
+
+func (u *antigravitySyncRoutingUpstream) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
+	if req != nil && req.URL != nil && strings.HasPrefix(req.URL.String(), u.antigravityHost) {
+		return http.DefaultClient.Do(req)
+	}
+	return u.registry.Do(req, proxyURL, accountID, accountConcurrency)
+}
+
+func (u *antigravitySyncRoutingUpstream) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, profile *tlsfingerprint.Profile) (*http.Response, error) {
+	if req != nil && req.URL != nil && strings.HasPrefix(req.URL.String(), u.antigravityHost) {
+		return http.DefaultClient.Do(req)
+	}
+	return u.registry.DoWithTLS(req, proxyURL, accountID, accountConcurrency, profile)
+}
 
 func antigravityModelSyncAccount(plan string) *Account {
 	return &Account{
@@ -30,6 +60,7 @@ func antigravityModelSyncAccount(plan string) *Account {
 func antigravityModelSyncService() *AccountTestService {
 	return &AccountTestService{
 		antigravityGatewayService: &AntigravityGatewayService{tokenProvider: &AntigravityTokenProvider{}},
+		httpUpstream:              testDefaultClientHTTPUpstream{},
 		cfg:                       upstreamModelSyncTestConfig(),
 	}
 }
@@ -90,7 +121,7 @@ func TestSyncUpstreamModelCatalogAntigravityPreservesDirectCapabilities(t *testi
 	registry := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader(`{"error":"registry unavailable"}`))}}
 	svc := antigravityModelSyncService()
 	svc.accountRepo = &upstreamModelMetadataRepoStub{}
-	svc.httpUpstream = registry
+	svc.httpUpstream = &antigravitySyncRoutingUpstream{antigravityHost: server.URL, registry: registry}
 
 	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
 	require.NoError(t, err)
@@ -174,7 +205,7 @@ func TestSyncUpstreamModelCatalogAntigravityMissingImageSupportIsTextOnly(t *tes
 	registry := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader(`{"error":"registry unavailable"}`))}}
 	svc := antigravityModelSyncService()
 	svc.accountRepo = &upstreamModelMetadataRepoStub{}
-	svc.httpUpstream = registry
+	svc.httpUpstream = &antigravitySyncRoutingUpstream{antigravityHost: server.URL, registry: registry}
 
 	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
 	require.NoError(t, err)

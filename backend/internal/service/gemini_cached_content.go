@@ -1094,7 +1094,7 @@ func (s *GeminiCachedContentService) doUpstream(ctx context.Context, account *Ac
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
-	resp, err := s.compat.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+	resp, err := s.compat.doGeminiUpstream(req, account, proxyURL, "gemini_cached_content")
 	if err != nil {
 		return nil, err
 	}

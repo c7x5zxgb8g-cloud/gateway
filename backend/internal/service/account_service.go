@@ -211,7 +211,19 @@ type AccountService struct {
 	accountRepo AccountRepository
 	groupRepo   GroupRepository
 	// B2-③ 保存期无价门禁用：ollama_cloud 账号保存时断言可出站模型名全部可定价。
-	billingService *BillingService
+	billingService        *BillingService
+	proxyIsolationRepo    ProxyIsolationRepository
+	upstreamClientEvictor UpstreamClientEvictor
+}
+
+// SetProxyIsolationRepository 注入严格代理 1:1 隔离仓储。
+func (s *AccountService) SetProxyIsolationRepository(repo ProxyIsolationRepository) {
+	s.proxyIsolationRepo = repo
+}
+
+// SetUpstreamClientEvictor 注入上游连接池驱逐器。
+func (s *AccountService) SetUpstreamClientEvictor(evictor UpstreamClientEvictor) {
+	s.upstreamClientEvictor = evictor
 }
 
 type groupExistenceBatchChecker interface {
@@ -265,6 +277,11 @@ func (s *AccountService) Create(ctx context.Context, req CreateAccountRequest) (
 	// B2-③ 保存期无价门禁：ollama_cloud 账号的可出站模型名必须全部可定价。
 	if err := validateOllamaCloudAccountModelPricingGate(s.billingService, account); err != nil {
 		return nil, err
+	}
+	if account.ProxyID != nil && *account.ProxyID > 0 && IsStrictProxyAccount(account.Platform, account.Type) && s.proxyIsolationRepo != nil {
+		if err := s.proxyIsolationRepo.EnsureProxyCapacity(ctx, *account.ProxyID, 0); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := s.accountRepo.Create(ctx, account); err != nil {
@@ -367,7 +384,13 @@ func (s *AccountService) Update(ctx context.Context, id int64, req UpdateAccount
 		account.Extra = prepareCodexFingerprintExtraForUpdate(account, account.Extra)
 	}
 
+	prevProxyID := cloneAccountValuePointer(account.ProxyID)
 	if req.ProxyID != nil {
+		if *req.ProxyID > 0 && IsStrictProxyAccount(account.Platform, account.Type) && s.proxyIsolationRepo != nil {
+			if err := s.proxyIsolationRepo.EnsureProxyCapacity(ctx, *req.ProxyID, account.ID); err != nil {
+				return nil, err
+			}
+		}
 		account.ProxyID = req.ProxyID
 	}
 
@@ -409,6 +432,9 @@ func (s *AccountService) Update(ctx context.Context, id int64, req UpdateAccount
 	// 执行更新
 	if err := s.accountRepo.Update(ctx, account); err != nil {
 		return nil, fmt.Errorf("update account: %w", err)
+	}
+	if !equalInt64Ptr(prevProxyID, account.ProxyID) && s.upstreamClientEvictor != nil {
+		s.upstreamClientEvictor.EvictAccountClient(account.ID)
 	}
 
 	// require_oauth_only 检查

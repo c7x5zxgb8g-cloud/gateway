@@ -98,7 +98,7 @@ func TestAntigravityUsage_AuthenticationStatus(t *testing.T) {
 			svc := &AccountUsageService{
 				accountRepo:             repo,
 				cache:                   NewUsageCache(),
-				antigravityQuotaFetcher: NewAntigravityQuotaFetcher(nil, &config.Config{}),
+				antigravityQuotaFetcher: NewAntigravityQuotaFetcher(nil, &config.Config{}, testDefaultClientHTTPUpstream{}, nil),
 			}
 			usage, err := svc.GetUsage(context.Background(), account.ID, tc.force)
 			require.NoError(t, err)

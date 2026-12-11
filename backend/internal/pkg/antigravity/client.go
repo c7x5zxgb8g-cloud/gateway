@@ -272,8 +272,34 @@ func IsPaidPlanType(planType string) bool {
 	return paidPlanFromTierID(planType) != ""
 }
 
+// RequestDoer executes outbound HTTP requests for Client.
+// Callers in production should back this with an account-scoped HTTPUpstream.DoWithTLS
+// pool so proxy isolation, TLS fingerprinting, and egress guardrails apply uniformly.
+type RequestDoer interface {
+	Do(req *http.Request) (*http.Response, error)
+}
+
+// RequestDoerFunc adapts a function to the RequestDoer interface.
+type RequestDoerFunc func(req *http.Request) (*http.Response, error)
+
+// Do invokes f(req). Returns ErrClientNotConfigured if f is nil.
+func (f RequestDoerFunc) Do(req *http.Request) (*http.Response, error) {
+	if f == nil {
+		return nil, ErrClientNotConfigured
+	}
+	return f(req)
+}
+
+// ErrClientNotConfigured is returned when a Client method is invoked on a nil Client
+// or a Client created without a valid RequestDoer (for example, NewClientWithDoer(nil)).
+var ErrClientNotConfigured = errors.New("antigravity client is not configured")
+
 // Client Antigravity API 客户端
 type Client struct {
+	doer RequestDoer
+	// httpClient is populated only by the deprecated NewClient constructor (and legacy
+	// package-internal tests). NewClientWithDoer leaves httpClient nil so no standalone
+	// *http.Client is allocated.
 	httpClient *http.Client
 }
 
@@ -286,6 +312,24 @@ const (
 	clientTimeout = 10 * time.Second
 )
 
+// NewClientWithDoer creates an Antigravity API client that routes all outbound HTTP
+// requests through doer without creating any standalone *http.Client.
+//
+// If doer is nil (including a typed-nil *http.Client or RequestDoerFunc), the returned
+// Client is non-nil and fail-closed: every outbound request method returns
+// ErrClientNotConfigured instead of falling back to http.DefaultClient.
+func NewClientWithDoer(doer RequestDoer) *Client {
+	if isNilDoer(doer) {
+		return &Client{}
+	}
+	return &Client{
+		doer: doer,
+	}
+}
+
+// NewClient creates an Antigravity API client backed by a standalone *http.Client.
+//
+// Deprecated: Use NewClientWithDoer backed by HTTPUpstream.DoWithTLS.
 func NewClient(proxyURL string) (*Client, error) {
 	client := &http.Client{
 		Timeout: clientTimeout,
@@ -308,8 +352,46 @@ func NewClient(proxyURL string) (*Client, error) {
 		client.Transport = transport
 	}
 	return &Client{
+		doer:       client,
 		httpClient: client,
 	}, nil
+}
+
+func isNilDoer(doer RequestDoer) bool {
+	if doer == nil {
+		return true
+	}
+	switch d := doer.(type) {
+	case *http.Client:
+		return d == nil
+	case RequestDoerFunc:
+		return d == nil
+	}
+	return false
+}
+
+func (c *Client) activeDoer() RequestDoer {
+	if c == nil {
+		return nil
+	}
+	if !isNilDoer(c.doer) {
+		return c.doer
+	}
+	if c.httpClient != nil {
+		return c.httpClient
+	}
+	return nil
+}
+
+func (c *Client) do(req *http.Request) (*http.Response, error) {
+	doer := c.activeDoer()
+	if doer == nil {
+		return nil, ErrClientNotConfigured
+	}
+	if hc, ok := doer.(*http.Client); ok {
+		return servertiming.Do(hc, req)
+	}
+	return doer.Do(req)
 }
 
 // IsConnectionError 判断是否为连接错误（网络超时、DNS 失败、连接拒绝）
@@ -368,7 +450,7 @@ func (c *Client) ExchangeCode(ctx context.Context, code, codeVerifier string) (*
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, err := servertiming.Do(c.httpClient, req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("token 交换请求失败: %w", err)
 	}
@@ -410,7 +492,7 @@ func (c *Client) RefreshToken(ctx context.Context, refreshToken string) (*TokenR
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, err := servertiming.Do(c.httpClient, req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("token 刷新请求失败: %w", err)
 	}
@@ -441,7 +523,7 @@ func (c *Client) GetUserInfo(ctx context.Context, accessToken string) (*UserInfo
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 
-	resp, err := servertiming.Do(c.httpClient, req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("用户信息请求失败: %w", err)
 	}
@@ -492,7 +574,7 @@ func (c *Client) LoadCodeAssist(ctx context.Context, accessToken string) (*LoadC
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
 
-		resp, err := servertiming.Do(c.httpClient, req)
+		resp, err := c.do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("loadCodeAssist 请求失败: %w", err)
 			if shouldFallbackToNextURL(err, 0) && urlIdx < len(availableURLs)-1 {
@@ -571,7 +653,7 @@ func (c *Client) OnboardUser(ctx context.Context, accessToken, tierID string) (s
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
 
-			resp, err := servertiming.Do(c.httpClient, req)
+			resp, err := c.do(req)
 			if err != nil {
 				lastErr = fmt.Errorf("onboardUser 请求失败: %w", err)
 				if shouldFallbackToNextURL(err, 0) && urlIdx < len(availableURLs)-1 {
@@ -698,8 +780,9 @@ func (c *Client) FetchAvailableModelsFromURL(ctx context.Context, baseURL, acces
 }
 
 func (c *Client) fetchAvailableModels(ctx context.Context, availableURLs []string, accessToken, projectID string, bodyLimit int64, fixedEndpoint bool) (*FetchAvailableModelsResponse, map[string]any, error) {
-	if c == nil || c.httpClient == nil {
-		return nil, nil, errors.New("antigravity client is not configured")
+	doer := c.fetchAvailableModelsDoer(fixedEndpoint)
+	if doer == nil {
+		return nil, nil, ErrClientNotConfigured
 	}
 	if bodyLimit <= 0 {
 		return nil, nil, errors.New("fetchAvailableModels body limit must be positive")
@@ -711,10 +794,6 @@ func (c *Client) fetchAvailableModels(ctx context.Context, availableURLs []strin
 		return nil, nil, fmt.Errorf("序列化请求失败: %w", err)
 	}
 
-	fetchClient := c.fetchAvailableModelsHTTPClient()
-	if fixedEndpoint {
-		fetchClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	}
 	var lastErr error
 	for urlIdx, baseURL := range availableURLs {
 		apiURL := baseURL + "/v1internal:fetchAvailableModels"
@@ -727,7 +806,7 @@ func (c *Client) fetchAvailableModels(ctx context.Context, availableURLs []strin
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
 
-		resp, err := servertiming.Do(fetchClient, req)
+		resp, err := doer.Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("fetchAvailableModels 请求失败: %w", err)
 			if shouldFallbackToNextURL(err, 0) && urlIdx < len(availableURLs)-1 {
@@ -780,10 +859,24 @@ func (c *Client) fetchAvailableModels(ctx context.Context, availableURLs []strin
 	return nil, nil, lastErr
 }
 
-func (c *Client) fetchAvailableModelsHTTPClient() *http.Client {
-	fetchClient := *c.httpClient
-	fetchClient.CheckRedirect = checkFetchAvailableModelsRedirect
-	return &fetchClient
+func (c *Client) fetchAvailableModelsDoer(fixedEndpoint bool) RequestDoer {
+	doer := c.activeDoer()
+	if doer == nil {
+		return nil
+	}
+	hc, ok := doer.(*http.Client)
+	if !ok {
+		return doer
+	}
+	fetchClient := *hc
+	if fixedEndpoint {
+		fetchClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	} else {
+		fetchClient.CheckRedirect = checkFetchAvailableModelsRedirect
+	}
+	return RequestDoerFunc(func(req *http.Request) (*http.Response, error) {
+		return servertiming.Do(&fetchClient, req)
+	})
 }
 
 func checkFetchAvailableModelsRedirect(req *http.Request, via []*http.Request) error {
@@ -886,7 +979,7 @@ func (c *Client) SetUserSettings(ctx context.Context, accessToken string) (*SetU
 	req.Header.Set("X-Goog-Api-Client", "gl-node/22.21.1")
 	req.Host = "daily-cloudcode-pa.googleapis.com"
 
-	resp, err := servertiming.Do(c.httpClient, req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("setUserSettings 请求失败: %w", err)
 	}
@@ -929,7 +1022,7 @@ func (c *Client) FetchUserInfo(ctx context.Context, accessToken, projectID strin
 	req.Header.Set("X-Goog-Api-Client", "gl-node/22.21.1")
 	req.Host = "daily-cloudcode-pa.googleapis.com"
 
-	resp, err := servertiming.Do(c.httpClient, req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetchUserInfo 请求失败: %w", err)
 	}

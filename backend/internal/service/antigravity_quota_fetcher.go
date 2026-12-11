@@ -30,13 +30,25 @@ const (
 
 // AntigravityQuotaFetcher 从 Antigravity API 获取额度
 type AntigravityQuotaFetcher struct {
-	proxyRepo ProxyRepository
-	cfg       *config.Config
+	proxyRepo           ProxyRepository
+	cfg                 *config.Config
+	httpUpstream        HTTPUpstream
+	tlsFPProfileService *TLSFingerprintProfileService
 }
 
 // NewAntigravityQuotaFetcher 创建 AntigravityQuotaFetcher
-func NewAntigravityQuotaFetcher(proxyRepo ProxyRepository, cfg *config.Config) *AntigravityQuotaFetcher {
-	return &AntigravityQuotaFetcher{proxyRepo: proxyRepo, cfg: cfg}
+func NewAntigravityQuotaFetcher(
+	proxyRepo ProxyRepository,
+	cfg *config.Config,
+	httpUpstream HTTPUpstream,
+	tlsFPProfileService *TLSFingerprintProfileService,
+) *AntigravityQuotaFetcher {
+	return &AntigravityQuotaFetcher{
+		proxyRepo:           proxyRepo,
+		cfg:                 cfg,
+		httpUpstream:        httpUpstream,
+		tlsFPProfileService: tlsFPProfileService,
+	}
 }
 
 // CanFetch 检查是否可以获取此账户的额度
@@ -53,7 +65,7 @@ func (f *AntigravityQuotaFetcher) FetchQuota(ctx context.Context, account *Accou
 	accessToken := account.GetCredential("access_token")
 	projectID := account.GetCredential("project_id")
 
-	client, err := antigravity.NewClient(proxyURL)
+	client, err := newAntigravityUpstreamClient(f.httpUpstream, f.tlsFPProfileService, f.cfg, account, proxyURL, "quota_fetcher")
 	if err != nil {
 		return nil, fmt.Errorf("create antigravity client failed: %w", err)
 	}
@@ -310,14 +322,14 @@ func buildAntigravityQuotaGroups(summary *antigravity.QuotaSummaryResponse) []*A
 
 // GetProxyURL 获取账户的代理 URL
 func (f *AntigravityQuotaFetcher) GetProxyURL(ctx context.Context, account *Account) string {
-	if account.ProxyID == nil || f.proxyRepo == nil {
+	if account == nil || account.ProxyID == nil || f.proxyRepo == nil {
 		return ""
 	}
-	proxy, err := f.proxyRepo.GetByID(ctx, *account.ProxyID)
-	if err != nil || proxy == nil {
+	proxyURL, err := resolveStrictProxyURL(ctx, f.proxyRepo, account.ProxyID, time.Now())
+	if err != nil {
 		return ""
 	}
-	return proxy.URL()
+	return proxyURL
 }
 
 // classifyForbiddenType 根据 403 响应体判断禁止类型

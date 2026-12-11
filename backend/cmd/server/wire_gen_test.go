@@ -26,7 +26,7 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 	oauthSvc := service.NewOAuthService(nil, nil)
 	openAIOAuthSvc := service.NewOpenAIOAuthService(nil, nil)
 	geminiOAuthSvc := service.NewGeminiOAuthService(nil, nil, nil, nil, cfg)
-	antigravityOAuthSvc := service.NewAntigravityOAuthService(nil)
+	antigravityOAuthSvc := service.NewAntigravityOAuthService(nil, nil, nil, nil, cfg)
 
 	tokenRefreshSvc := service.NewTokenRefreshService(
 		nil,

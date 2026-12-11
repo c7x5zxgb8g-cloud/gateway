@@ -125,6 +125,36 @@ func ExpiryWarnDays(v int) predicate.Proxy {
 	return predicate.Proxy(sql.FieldEQ(FieldExpiryWarnDays, v))
 }
 
+// Asn applies equality check predicate on the "asn" field. It's identical to AsnEQ.
+func Asn(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldAsn, v))
+}
+
+// SubnetCidr applies equality check predicate on the "subnet_cidr" field. It's identical to SubnetCidrEQ.
+func SubnetCidr(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldSubnetCidr, v))
+}
+
+// PoolRole applies equality check predicate on the "pool_role" field. It's identical to PoolRoleEQ.
+func PoolRole(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldPoolRole, v))
+}
+
+// MaxAccounts applies equality check predicate on the "max_accounts" field. It's identical to MaxAccountsEQ.
+func MaxAccounts(v int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldMaxAccounts, v))
+}
+
+// QuarantinedUntil applies equality check predicate on the "quarantined_until" field. It's identical to QuarantinedUntilEQ.
+func QuarantinedUntil(v time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldQuarantinedUntil, v))
+}
+
+// QuarantineReason applies equality check predicate on the "quarantine_reason" field. It's identical to QuarantineReasonEQ.
+func QuarantineReason(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldQuarantineReason, v))
+}
+
 // CreatedAtEQ applies the EQ predicate on the "created_at" field.
 func CreatedAtEQ(v time.Time) predicate.Proxy {
 	return predicate.Proxy(sql.FieldEQ(FieldCreatedAt, v))
@@ -888,6 +918,386 @@ func ExpiryWarnDaysLT(v int) predicate.Proxy {
 // ExpiryWarnDaysLTE applies the LTE predicate on the "expiry_warn_days" field.
 func ExpiryWarnDaysLTE(v int) predicate.Proxy {
 	return predicate.Proxy(sql.FieldLTE(FieldExpiryWarnDays, v))
+}
+
+// AsnEQ applies the EQ predicate on the "asn" field.
+func AsnEQ(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldAsn, v))
+}
+
+// AsnNEQ applies the NEQ predicate on the "asn" field.
+func AsnNEQ(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNEQ(FieldAsn, v))
+}
+
+// AsnIn applies the In predicate on the "asn" field.
+func AsnIn(vs ...string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldIn(FieldAsn, vs...))
+}
+
+// AsnNotIn applies the NotIn predicate on the "asn" field.
+func AsnNotIn(vs ...string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNotIn(FieldAsn, vs...))
+}
+
+// AsnGT applies the GT predicate on the "asn" field.
+func AsnGT(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldGT(FieldAsn, v))
+}
+
+// AsnGTE applies the GTE predicate on the "asn" field.
+func AsnGTE(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldGTE(FieldAsn, v))
+}
+
+// AsnLT applies the LT predicate on the "asn" field.
+func AsnLT(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldLT(FieldAsn, v))
+}
+
+// AsnLTE applies the LTE predicate on the "asn" field.
+func AsnLTE(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldLTE(FieldAsn, v))
+}
+
+// AsnContains applies the Contains predicate on the "asn" field.
+func AsnContains(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldContains(FieldAsn, v))
+}
+
+// AsnHasPrefix applies the HasPrefix predicate on the "asn" field.
+func AsnHasPrefix(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldHasPrefix(FieldAsn, v))
+}
+
+// AsnHasSuffix applies the HasSuffix predicate on the "asn" field.
+func AsnHasSuffix(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldHasSuffix(FieldAsn, v))
+}
+
+// AsnIsNil applies the IsNil predicate on the "asn" field.
+func AsnIsNil() predicate.Proxy {
+	return predicate.Proxy(sql.FieldIsNull(FieldAsn))
+}
+
+// AsnNotNil applies the NotNil predicate on the "asn" field.
+func AsnNotNil() predicate.Proxy {
+	return predicate.Proxy(sql.FieldNotNull(FieldAsn))
+}
+
+// AsnEqualFold applies the EqualFold predicate on the "asn" field.
+func AsnEqualFold(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEqualFold(FieldAsn, v))
+}
+
+// AsnContainsFold applies the ContainsFold predicate on the "asn" field.
+func AsnContainsFold(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldContainsFold(FieldAsn, v))
+}
+
+// SubnetCidrEQ applies the EQ predicate on the "subnet_cidr" field.
+func SubnetCidrEQ(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldSubnetCidr, v))
+}
+
+// SubnetCidrNEQ applies the NEQ predicate on the "subnet_cidr" field.
+func SubnetCidrNEQ(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNEQ(FieldSubnetCidr, v))
+}
+
+// SubnetCidrIn applies the In predicate on the "subnet_cidr" field.
+func SubnetCidrIn(vs ...string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldIn(FieldSubnetCidr, vs...))
+}
+
+// SubnetCidrNotIn applies the NotIn predicate on the "subnet_cidr" field.
+func SubnetCidrNotIn(vs ...string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNotIn(FieldSubnetCidr, vs...))
+}
+
+// SubnetCidrGT applies the GT predicate on the "subnet_cidr" field.
+func SubnetCidrGT(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldGT(FieldSubnetCidr, v))
+}
+
+// SubnetCidrGTE applies the GTE predicate on the "subnet_cidr" field.
+func SubnetCidrGTE(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldGTE(FieldSubnetCidr, v))
+}
+
+// SubnetCidrLT applies the LT predicate on the "subnet_cidr" field.
+func SubnetCidrLT(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldLT(FieldSubnetCidr, v))
+}
+
+// SubnetCidrLTE applies the LTE predicate on the "subnet_cidr" field.
+func SubnetCidrLTE(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldLTE(FieldSubnetCidr, v))
+}
+
+// SubnetCidrContains applies the Contains predicate on the "subnet_cidr" field.
+func SubnetCidrContains(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldContains(FieldSubnetCidr, v))
+}
+
+// SubnetCidrHasPrefix applies the HasPrefix predicate on the "subnet_cidr" field.
+func SubnetCidrHasPrefix(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldHasPrefix(FieldSubnetCidr, v))
+}
+
+// SubnetCidrHasSuffix applies the HasSuffix predicate on the "subnet_cidr" field.
+func SubnetCidrHasSuffix(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldHasSuffix(FieldSubnetCidr, v))
+}
+
+// SubnetCidrIsNil applies the IsNil predicate on the "subnet_cidr" field.
+func SubnetCidrIsNil() predicate.Proxy {
+	return predicate.Proxy(sql.FieldIsNull(FieldSubnetCidr))
+}
+
+// SubnetCidrNotNil applies the NotNil predicate on the "subnet_cidr" field.
+func SubnetCidrNotNil() predicate.Proxy {
+	return predicate.Proxy(sql.FieldNotNull(FieldSubnetCidr))
+}
+
+// SubnetCidrEqualFold applies the EqualFold predicate on the "subnet_cidr" field.
+func SubnetCidrEqualFold(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEqualFold(FieldSubnetCidr, v))
+}
+
+// SubnetCidrContainsFold applies the ContainsFold predicate on the "subnet_cidr" field.
+func SubnetCidrContainsFold(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldContainsFold(FieldSubnetCidr, v))
+}
+
+// PoolRoleEQ applies the EQ predicate on the "pool_role" field.
+func PoolRoleEQ(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldPoolRole, v))
+}
+
+// PoolRoleNEQ applies the NEQ predicate on the "pool_role" field.
+func PoolRoleNEQ(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNEQ(FieldPoolRole, v))
+}
+
+// PoolRoleIn applies the In predicate on the "pool_role" field.
+func PoolRoleIn(vs ...string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldIn(FieldPoolRole, vs...))
+}
+
+// PoolRoleNotIn applies the NotIn predicate on the "pool_role" field.
+func PoolRoleNotIn(vs ...string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNotIn(FieldPoolRole, vs...))
+}
+
+// PoolRoleGT applies the GT predicate on the "pool_role" field.
+func PoolRoleGT(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldGT(FieldPoolRole, v))
+}
+
+// PoolRoleGTE applies the GTE predicate on the "pool_role" field.
+func PoolRoleGTE(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldGTE(FieldPoolRole, v))
+}
+
+// PoolRoleLT applies the LT predicate on the "pool_role" field.
+func PoolRoleLT(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldLT(FieldPoolRole, v))
+}
+
+// PoolRoleLTE applies the LTE predicate on the "pool_role" field.
+func PoolRoleLTE(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldLTE(FieldPoolRole, v))
+}
+
+// PoolRoleContains applies the Contains predicate on the "pool_role" field.
+func PoolRoleContains(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldContains(FieldPoolRole, v))
+}
+
+// PoolRoleHasPrefix applies the HasPrefix predicate on the "pool_role" field.
+func PoolRoleHasPrefix(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldHasPrefix(FieldPoolRole, v))
+}
+
+// PoolRoleHasSuffix applies the HasSuffix predicate on the "pool_role" field.
+func PoolRoleHasSuffix(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldHasSuffix(FieldPoolRole, v))
+}
+
+// PoolRoleEqualFold applies the EqualFold predicate on the "pool_role" field.
+func PoolRoleEqualFold(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEqualFold(FieldPoolRole, v))
+}
+
+// PoolRoleContainsFold applies the ContainsFold predicate on the "pool_role" field.
+func PoolRoleContainsFold(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldContainsFold(FieldPoolRole, v))
+}
+
+// MaxAccountsEQ applies the EQ predicate on the "max_accounts" field.
+func MaxAccountsEQ(v int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldMaxAccounts, v))
+}
+
+// MaxAccountsNEQ applies the NEQ predicate on the "max_accounts" field.
+func MaxAccountsNEQ(v int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNEQ(FieldMaxAccounts, v))
+}
+
+// MaxAccountsIn applies the In predicate on the "max_accounts" field.
+func MaxAccountsIn(vs ...int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldIn(FieldMaxAccounts, vs...))
+}
+
+// MaxAccountsNotIn applies the NotIn predicate on the "max_accounts" field.
+func MaxAccountsNotIn(vs ...int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNotIn(FieldMaxAccounts, vs...))
+}
+
+// MaxAccountsGT applies the GT predicate on the "max_accounts" field.
+func MaxAccountsGT(v int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldGT(FieldMaxAccounts, v))
+}
+
+// MaxAccountsGTE applies the GTE predicate on the "max_accounts" field.
+func MaxAccountsGTE(v int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldGTE(FieldMaxAccounts, v))
+}
+
+// MaxAccountsLT applies the LT predicate on the "max_accounts" field.
+func MaxAccountsLT(v int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldLT(FieldMaxAccounts, v))
+}
+
+// MaxAccountsLTE applies the LTE predicate on the "max_accounts" field.
+func MaxAccountsLTE(v int) predicate.Proxy {
+	return predicate.Proxy(sql.FieldLTE(FieldMaxAccounts, v))
+}
+
+// QuarantinedUntilEQ applies the EQ predicate on the "quarantined_until" field.
+func QuarantinedUntilEQ(v time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldQuarantinedUntil, v))
+}
+
+// QuarantinedUntilNEQ applies the NEQ predicate on the "quarantined_until" field.
+func QuarantinedUntilNEQ(v time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNEQ(FieldQuarantinedUntil, v))
+}
+
+// QuarantinedUntilIn applies the In predicate on the "quarantined_until" field.
+func QuarantinedUntilIn(vs ...time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldIn(FieldQuarantinedUntil, vs...))
+}
+
+// QuarantinedUntilNotIn applies the NotIn predicate on the "quarantined_until" field.
+func QuarantinedUntilNotIn(vs ...time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNotIn(FieldQuarantinedUntil, vs...))
+}
+
+// QuarantinedUntilGT applies the GT predicate on the "quarantined_until" field.
+func QuarantinedUntilGT(v time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldGT(FieldQuarantinedUntil, v))
+}
+
+// QuarantinedUntilGTE applies the GTE predicate on the "quarantined_until" field.
+func QuarantinedUntilGTE(v time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldGTE(FieldQuarantinedUntil, v))
+}
+
+// QuarantinedUntilLT applies the LT predicate on the "quarantined_until" field.
+func QuarantinedUntilLT(v time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldLT(FieldQuarantinedUntil, v))
+}
+
+// QuarantinedUntilLTE applies the LTE predicate on the "quarantined_until" field.
+func QuarantinedUntilLTE(v time.Time) predicate.Proxy {
+	return predicate.Proxy(sql.FieldLTE(FieldQuarantinedUntil, v))
+}
+
+// QuarantinedUntilIsNil applies the IsNil predicate on the "quarantined_until" field.
+func QuarantinedUntilIsNil() predicate.Proxy {
+	return predicate.Proxy(sql.FieldIsNull(FieldQuarantinedUntil))
+}
+
+// QuarantinedUntilNotNil applies the NotNil predicate on the "quarantined_until" field.
+func QuarantinedUntilNotNil() predicate.Proxy {
+	return predicate.Proxy(sql.FieldNotNull(FieldQuarantinedUntil))
+}
+
+// QuarantineReasonEQ applies the EQ predicate on the "quarantine_reason" field.
+func QuarantineReasonEQ(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEQ(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonNEQ applies the NEQ predicate on the "quarantine_reason" field.
+func QuarantineReasonNEQ(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNEQ(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonIn applies the In predicate on the "quarantine_reason" field.
+func QuarantineReasonIn(vs ...string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldIn(FieldQuarantineReason, vs...))
+}
+
+// QuarantineReasonNotIn applies the NotIn predicate on the "quarantine_reason" field.
+func QuarantineReasonNotIn(vs ...string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldNotIn(FieldQuarantineReason, vs...))
+}
+
+// QuarantineReasonGT applies the GT predicate on the "quarantine_reason" field.
+func QuarantineReasonGT(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldGT(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonGTE applies the GTE predicate on the "quarantine_reason" field.
+func QuarantineReasonGTE(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldGTE(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonLT applies the LT predicate on the "quarantine_reason" field.
+func QuarantineReasonLT(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldLT(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonLTE applies the LTE predicate on the "quarantine_reason" field.
+func QuarantineReasonLTE(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldLTE(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonContains applies the Contains predicate on the "quarantine_reason" field.
+func QuarantineReasonContains(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldContains(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonHasPrefix applies the HasPrefix predicate on the "quarantine_reason" field.
+func QuarantineReasonHasPrefix(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldHasPrefix(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonHasSuffix applies the HasSuffix predicate on the "quarantine_reason" field.
+func QuarantineReasonHasSuffix(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldHasSuffix(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonIsNil applies the IsNil predicate on the "quarantine_reason" field.
+func QuarantineReasonIsNil() predicate.Proxy {
+	return predicate.Proxy(sql.FieldIsNull(FieldQuarantineReason))
+}
+
+// QuarantineReasonNotNil applies the NotNil predicate on the "quarantine_reason" field.
+func QuarantineReasonNotNil() predicate.Proxy {
+	return predicate.Proxy(sql.FieldNotNull(FieldQuarantineReason))
+}
+
+// QuarantineReasonEqualFold applies the EqualFold predicate on the "quarantine_reason" field.
+func QuarantineReasonEqualFold(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldEqualFold(FieldQuarantineReason, v))
+}
+
+// QuarantineReasonContainsFold applies the ContainsFold predicate on the "quarantine_reason" field.
+func QuarantineReasonContainsFold(v string) predicate.Proxy {
+	return predicate.Proxy(sql.FieldContainsFold(FieldQuarantineReason, v))
 }
 
 // HasAccounts applies the HasEdge predicate on the "accounts" edge.
