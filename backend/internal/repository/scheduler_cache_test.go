@@ -65,7 +65,7 @@ func TestSchedulerMetadataAccountKeepsProArgonQuotaIsolation(t *testing.T) {
 		},
 		Extra: map[string]any{
 			"model_rate_limits": map[string]any{
-				"antigravity:gemini:argon": map[string]any{
+				service.AntigravityBucketGeminiArgon: map[string]any{
 					"rate_limit_reset_at": time.Now().Add(time.Hour).Format(time.RFC3339),
 				},
 			},

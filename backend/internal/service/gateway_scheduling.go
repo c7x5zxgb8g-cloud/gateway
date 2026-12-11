@@ -12,13 +12,16 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
+	"github.com/google/uuid"
 )
 
 // SelectAccount 选择账号（粘性会话+优先级）
@@ -203,7 +206,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				return nil, err
 			}
 
-			result, err := s.tryAcquireAccountSlot(ctx, account.ID, account.Concurrency)
+			result, err := s.tryAcquireAccountSlotForModel(ctx, account, requestedModel)
 			if err == nil && result.Acquired {
 				// 获取槽位后检查会话限制（使用 sessionHash 作为会话标识符）
 				if !s.checkAndRegisterSession(ctx, account, sessionHash) {
@@ -211,6 +214,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 					localExcluded[account.ID] = struct{}{} // 排除此账号
 					continue                               // 重新选择
 				}
+				s.recordAntigravityBucketRPM(ctx, account, requestedModel)
 				return s.newSelectionResult(ctx, groupID, account, true, result.ReleaseFunc, nil)
 			}
 
@@ -225,7 +229,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				if waitingCount < cfg.StickySessionMaxWaiting {
 					return s.newSelectionResult(ctx, groupID, account, false, nil, &AccountWaitPlan{
 						AccountID:      account.ID,
-						MaxConcurrency: account.Concurrency,
+						MaxConcurrency: effectiveSchedulingConcurrency(account),
 						Timeout:        cfg.StickySessionWaitTimeout,
 						MaxWaiting:     cfg.StickySessionMaxWaiting,
 					})
@@ -233,7 +237,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			}
 			return s.newSelectionResult(ctx, groupID, account, false, nil, &AccountWaitPlan{
 				AccountID:      account.ID,
-				MaxConcurrency: account.Concurrency,
+				MaxConcurrency: effectiveSchedulingConcurrency(account),
 				Timeout:        cfg.FallbackWaitTimeout,
 				MaxWaiting:     cfg.FallbackMaxWaiting,
 			})
@@ -254,7 +258,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		return nil, ErrNoAvailableAccounts
 	}
 	ctx = s.withWindowCostPrefetch(ctx, accounts)
-	ctx = s.withRPMPrefetch(ctx, accounts)
+	ctx = s.withRPMPrefetchForModel(ctx, accounts, requestedModel)
 	ctx = s.withAntigravityModelCooldownPrefetch(ctx, accounts, requestedModel)
 
 	// 提前构建 accountByID（供 Layer 1 和 Layer 1.5 使用）
@@ -393,7 +397,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 						rpmPass := gatePass && s.isAccountSchedulableForRPM(ctx, stickyAccount, true)
 
 						if rpmPass { // 粘性会话窗口费用+RPM 检查
-							result, err := s.tryAcquireAccountSlot(ctx, stickyAccountID, stickyAccount.Concurrency)
+							result, err := s.tryAcquireAccountSlotForModel(ctx, stickyAccount, requestedModel)
 							if err == nil && result.Acquired {
 								// 会话数量限制检查
 								if !s.checkAndRegisterSession(ctx, stickyAccount, sessionHash) {
@@ -409,6 +413,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 									if s.debugModelRoutingEnabled() {
 										logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed sticky hit: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), stickyAccountID)
 									}
+									s.recordAntigravityBucketRPM(ctx, stickyAccount, requestedModel)
 									return s.newSelectionResult(ctx, groupID, stickyAccount, true, result.ReleaseFunc, nil)
 								}
 							}
@@ -426,7 +431,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 										// 直接返回会导致后续转发缺少凭证而鉴权失败。
 										return s.newSelectionResult(ctx, groupID, stickyAccount, false, nil, &AccountWaitPlan{
 											AccountID:      stickyAccountID,
-											MaxConcurrency: stickyAccount.Concurrency,
+											MaxConcurrency: effectiveSchedulingConcurrency(stickyAccount),
 											Timeout:        cfg.StickySessionWaitTimeout,
 											MaxWaiting:     cfg.StickySessionMaxWaiting,
 										})
@@ -460,19 +465,20 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				}
 			}
 
-			// 2. 批量获取负载信息
-			routingLoads := make([]AccountWithConcurrency, 0, len(routingCandidates))
-			for _, acc := range routingCandidates {
+			// 2. Top-64 候选采样后批量获取负载信息（限制单次 Redis 读命令数）
+			routingSampled := capTopSchedulingCandidates(routingCandidates, maxSchedulingLoadBatchCandidates, s.nextTopCandidateOffset())
+			routingLoads := make([]AccountWithConcurrency, 0, len(routingSampled))
+			for _, acc := range routingSampled {
 				routingLoads = append(routingLoads, AccountWithConcurrency{
 					ID:             acc.ID,
-					MaxConcurrency: acc.EffectiveLoadFactor(),
+					MaxConcurrency: effectiveSchedulingLoadFactor(acc),
 				})
 			}
 			routingLoadMap, _ := s.concurrencyService.GetAccountsLoadBatch(ctx, routingLoads)
 
 			// 3. 按负载感知排序
 			var routingAvailable []accountWithLoad
-			for _, acc := range routingCandidates {
+			for _, acc := range routingSampled {
 				loadInfo := routingLoadMap[acc.ID]
 				if loadInfo == nil {
 					loadInfo = &AccountLoadInfo{AccountID: acc.ID}
@@ -507,7 +513,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 
 				// 4. 尝试获取槽位
 				for _, item := range routingAvailable {
-					result, err := s.tryAcquireAccountSlot(ctx, item.account.ID, item.account.Concurrency)
+					result, err := s.tryAcquireAccountSlotForModel(ctx, item.account, requestedModel)
 					if err == nil && result.Acquired {
 						// 会话数量限制检查
 						if !s.checkAndRegisterSession(ctx, item.account, sessionHash) {
@@ -520,6 +526,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 						if s.debugModelRoutingEnabled() {
 							logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] routed select: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), item.account.ID)
 						}
+						s.recordAntigravityBucketRPM(ctx, item.account, requestedModel)
 						return s.newSelectionResult(ctx, groupID, item.account, true, result.ReleaseFunc, nil)
 					}
 				}
@@ -535,7 +542,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 					}
 					return s.newSelectionResult(ctx, groupID, item.account, false, nil, &AccountWaitPlan{
 						AccountID:      item.account.ID,
-						MaxConcurrency: item.account.Concurrency,
+						MaxConcurrency: effectiveSchedulingConcurrency(item.account),
 						Timeout:        cfg.StickySessionWaitTimeout,
 						MaxWaiting:     cfg.StickySessionMaxWaiting,
 					})
@@ -593,7 +600,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				)
 
 				if !clearSticky && platformOK && profitOK && modelSupported && channelOK && modelSchedulable && quotaOK && windowCostOK && rpmOK && schedulable {
-					result, err := s.tryAcquireAccountSlot(ctx, accountID, account.Concurrency)
+					result, err := s.tryAcquireAccountSlotForModel(ctx, account, requestedModel)
 					if err == nil && result.Acquired {
 						// 会话数量限制检查
 						if !s.checkAndRegisterSession(ctx, account, sessionHash) {
@@ -612,6 +619,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 							if s.cache != nil {
 								_ = s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), sessionHash, stickySessionTTL)
 							}
+							s.recordAntigravityBucketRPM(ctx, account, requestedModel)
 							return s.newSelectionResult(ctx, groupID, account, true, result.ReleaseFunc, nil)
 						}
 					} else {
@@ -634,7 +642,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 							)
 							return s.newSelectionResult(ctx, groupID, account, false, nil, &AccountWaitPlan{
 								AccountID:      accountID,
-								MaxConcurrency: account.Concurrency,
+								MaxConcurrency: effectiveSchedulingConcurrency(account),
 								Timeout:        cfg.StickySessionWaitTimeout,
 								MaxWaiting:     cfg.StickySessionMaxWaiting,
 							})
@@ -732,29 +740,39 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		return nil, ErrNoAvailableAccounts
 	}
 
-	accountLoads := make([]AccountWithConcurrency, 0, len(candidates))
-	for _, acc := range candidates {
+	// PR-5: Top-64 候选采样 + Antigravity 配额窗口预取与已知耗尽过滤（单次 Redis 批量读严格 <= 64）
+	sampledCandidates, quotaEvals := s.sampleAndFilterCandidatesByQuotaWindow(ctx, candidates, requestedModel)
+	if len(sampledCandidates) == 0 {
+		return nil, ErrNoAvailableAccounts
+	}
+
+	accountLoads := make([]AccountWithConcurrency, 0, len(sampledCandidates))
+	for _, acc := range sampledCandidates {
 		accountLoads = append(accountLoads, AccountWithConcurrency{
 			ID:             acc.ID,
-			MaxConcurrency: acc.EffectiveLoadFactor(),
+			MaxConcurrency: effectiveSchedulingLoadFactor(acc),
 		})
 	}
 
 	loadMap, err := s.concurrencyService.GetAccountsLoadBatch(ctx, accountLoads)
 	if err != nil {
-		if result, ok, legacyErr := s.tryAcquireByLegacyOrder(ctx, candidates, groupID, sessionHash, preferOAuth); legacyErr != nil {
+		if result, ok, legacyErr := s.tryAcquireByLegacyOrder(ctx, sampledCandidates, groupID, sessionHash, requestedModel, preferOAuth); legacyErr != nil {
 			return nil, legacyErr
 		} else if ok {
 			return result, nil
 		}
 	} else {
-		var available []accountWithLoad
-		for _, acc := range candidates {
+		available := make([]accountWithLoad, 0, len(sampledCandidates))
+		hasAntigravityAvailable := platform == PlatformAntigravity
+		for _, acc := range sampledCandidates {
 			loadInfo := loadMap[acc.ID]
 			if loadInfo == nil {
 				loadInfo = &AccountLoadInfo{AccountID: acc.ID}
 			}
 			if loadInfo.LoadRate < 100 {
+				if acc.Platform == PlatformAntigravity {
+					hasAntigravityAvailable = true
+				}
 				available = append(available, accountWithLoad{
 					account:  acc,
 					loadInfo: loadInfo,
@@ -762,23 +780,23 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			}
 		}
 
-		// 分层过滤选择：优先级 →（可选）最早重置 → 负载率 → LRU
+		// 分层过滤选择：
+		// - Antigravity 候选池：优先级 → 15 分钟 EDF 即将重置配额桶 → 动态窗口加权 P2C (LoadRate 50% + remainingPct 35% + tierBonus 15%)
+		// - 其他平台：优先级 →（可选）最早重置 → 负载率 → LRU
+		// 槽位竞争失败统一使用 O(1) swap-remove 避免 O(N^2) 切片重建。
 		for len(available) > 0 {
-			// 1. 取优先级最小的集合
-			candidates := filterByMinPriority(available)
-			// 2. （可选）use-it-or-lose-it：优先选用会话窗口最早重置的账号
-			if cfg.PreferSoonestReset {
-				candidates = filterBySoonestReset(candidates)
+			var selectedIdx int
+			var selected *accountWithLoad
+			if hasAntigravityAvailable && (platform == PlatformAntigravity || len(quotaEvals) > 0 || minPriorityPoolHasAntigravity(available)) {
+				selectedIdx, selected = selectByEDFAndWeightedP2C(available, quotaEvals)
+			} else {
+				selectedIdx, selected = selectByLegacyTieredOrder(available, cfg.PreferSoonestReset, preferOAuth)
 			}
-			// 3. 取负载率最低的集合
-			candidates = filterByMinLoadRate(candidates)
-			// 4. LRU 选择最久未用的账号
-			selected := selectByLRU(candidates, preferOAuth)
-			if selected == nil {
+			if selected == nil || selectedIdx < 0 || selectedIdx >= len(available) {
 				break
 			}
 
-			result, err := s.tryAcquireAccountSlot(ctx, selected.account.ID, selected.account.Concurrency)
+			result, err := s.tryAcquireAccountSlotForModel(ctx, selected.account, requestedModel)
 			if err == nil && result.Acquired {
 				// 会话数量限制检查
 				if !s.checkAndRegisterSession(ctx, selected.account, sessionHash) {
@@ -787,32 +805,29 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 					if sessionHash != "" && s.cache != nil {
 						_ = s.bindGatewayStickySessionDuringSelection(ctx, groupID, sessionHash, selected.account.ID)
 					}
+					s.recordAntigravityBucketRPM(ctx, selected.account, requestedModel)
 					return s.newSelectionResult(ctx, groupID, selected.account, true, result.ReleaseFunc, nil)
 				}
 			}
 
-			// 移除已尝试的账号，重新进行分层过滤
-			selectedID := selected.account.ID
-			newAvailable := make([]accountWithLoad, 0, len(available)-1)
-			for _, acc := range available {
-				if acc.account.ID != selectedID {
-					newAvailable = append(newAvailable, acc)
-				}
-			}
-			available = newAvailable
+			// O(1) swap-remove 移除已尝试的账号
+			last := len(available) - 1
+			available[selectedIdx] = available[last]
+			available[last] = accountWithLoad{}
+			available = available[:last]
 		}
 	}
 
 	// ============ Layer 3: 兜底排队 ============
-	s.sortCandidatesForFallback(candidates, preferOAuth, cfg.FallbackSelectionMode)
-	for _, acc := range candidates {
+	s.sortCandidatesForFallback(sampledCandidates, preferOAuth, cfg.FallbackSelectionMode)
+	for _, acc := range sampledCandidates {
 		// 会话数量限制检查（等待计划也需要占用会话配额）
 		if !s.checkAndRegisterSession(ctx, acc, sessionHash) {
 			continue // 会话限制已满，尝试下一个账号
 		}
 		return s.newSelectionResult(ctx, groupID, acc, false, nil, &AccountWaitPlan{
 			AccountID:      acc.ID,
-			MaxConcurrency: acc.Concurrency,
+			MaxConcurrency: effectiveSchedulingConcurrency(acc),
 			Timeout:        cfg.FallbackWaitTimeout,
 			MaxWaiting:     cfg.FallbackMaxWaiting,
 		})
@@ -820,12 +835,12 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	return nil, ErrNoAvailableAccounts
 }
 
-func (s *GatewayService) tryAcquireByLegacyOrder(ctx context.Context, candidates []*Account, groupID *int64, sessionHash string, preferOAuth bool) (*AccountSelectionResult, bool, error) {
+func (s *GatewayService) tryAcquireByLegacyOrder(ctx context.Context, candidates []*Account, groupID *int64, sessionHash string, requestedModel string, preferOAuth bool) (*AccountSelectionResult, bool, error) {
 	ordered := append([]*Account(nil), candidates...)
 	sortAccountsByPriorityAndLastUsed(ordered, preferOAuth)
 
 	for _, acc := range ordered {
-		result, err := s.tryAcquireAccountSlot(ctx, acc.ID, acc.Concurrency)
+		result, err := s.tryAcquireAccountSlotForModel(ctx, acc, requestedModel)
 		if err == nil && result.Acquired {
 			// 会话数量限制检查
 			if !s.checkAndRegisterSession(ctx, acc, sessionHash) {
@@ -835,6 +850,7 @@ func (s *GatewayService) tryAcquireByLegacyOrder(ctx context.Context, candidates
 			if sessionHash != "" && s.cache != nil {
 				_ = s.bindGatewayStickySessionDuringSelection(ctx, groupID, sessionHash, acc.ID)
 			}
+			s.recordAntigravityBucketRPM(ctx, acc, requestedModel)
 			selection, err := s.newSelectionResult(ctx, groupID, acc, true, result.ReleaseFunc, nil)
 			if err != nil {
 				return nil, false, err
@@ -1488,6 +1504,541 @@ func (s *GatewayService) tryAcquireAccountSlot(ctx context.Context, accountID in
 	return s.concurrencyService.AcquireAccountSlot(ctx, accountID, maxConcurrency)
 }
 
+const (
+	maxSchedulingLoadBatchCandidates  = 64
+	defaultAntigravityTextConcurrency = 2
+	antigravityEDFSliceDuration       = 15 * time.Minute
+	antigravityEDFWeeklyHorizon       = 24 * time.Hour
+	antigravityEDF5hHorizon           = 2 * time.Hour
+	antigravityEDFMinRemaining        = 0.10
+	antigravityP2CMinWindow           = 8
+	antigravityP2CMaxWindow           = 64
+	antigravityImageReleaseTimeout    = 5 * time.Second
+)
+
+func (s *GatewayService) nextTopCandidateOffset() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.topCandidateOffset.Add(1) - 1
+}
+
+// effectiveSchedulingConcurrency computes the concurrency limit enforced on slot
+// acquisition:
+//   - warmup / suspect accounts are strictly capped to 1 (matching EffectiveConcurrency()).
+//   - Antigravity accounts with unset/zero concurrency default to 2 for text requests.
+//   - Otherwise falls back to Account.EffectiveConcurrency().
+func effectiveSchedulingConcurrency(acc *Account) int {
+	if acc == nil {
+		return 1
+	}
+	switch acc.EffectiveLifecycleState() {
+	case AccountLifecycleWarmup, AccountLifecycleSuspect:
+		return 1
+	}
+	if acc.Concurrency > 0 {
+		return acc.Concurrency
+	}
+	if acc.Platform == PlatformAntigravity {
+		return defaultAntigravityTextConcurrency
+	}
+	return acc.EffectiveConcurrency()
+}
+
+func effectiveSchedulingLoadFactor(acc *Account) int {
+	if acc == nil {
+		return 1
+	}
+	switch acc.EffectiveLifecycleState() {
+	case AccountLifecycleWarmup, AccountLifecycleSuspect:
+		return 1
+	}
+	if acc.LoadFactor != nil && *acc.LoadFactor > 0 {
+		return *acc.LoadFactor
+	}
+	return effectiveSchedulingConcurrency(acc)
+}
+
+func resolveAntigravityBucketForRequest(ctx context.Context, account *Account, requestedModel string) string {
+	if account == nil || account.Platform != PlatformAntigravity || strings.TrimSpace(requestedModel) == "" {
+		return ""
+	}
+	mappedModel := resolveFinalAntigravityModelKey(ctx, account, requestedModel)
+	if strings.TrimSpace(mappedModel) == "" {
+		mappedModel = resolveAntigravityModelKey(requestedModel)
+	}
+	return AntigravityModelFamilyBucket(mappedModel)
+}
+
+// tryAcquireAccountSlotForModel acquires the primary concurrency slot using
+// effectiveSchedulingConcurrency, and for Antigravity image models additionally
+// acquires the dedicated image concurrency slot (concurrency:ag_img:{accountID},
+// limit 1) and wraps ReleaseFunc so both slots are released cleanly on completion.
+func (s *GatewayService) tryAcquireAccountSlotForModel(ctx context.Context, account *Account, requestedModel string) (*AcquireResult, error) {
+	if account == nil {
+		return &AcquireResult{Acquired: false}, nil
+	}
+	maxConc := effectiveSchedulingConcurrency(account)
+	res, err := s.tryAcquireAccountSlot(ctx, account.ID, maxConc)
+	if err != nil || res == nil || !res.Acquired {
+		return res, err
+	}
+
+	if s != nil && s.antigravityImageConcurrency != nil && resolveAntigravityBucketForRequest(ctx, account, requestedModel) == AntigravityBucketGeminiImage {
+		imgReqID := "agimg-" + uuid.NewString()
+		imgAcquired, imgErr := s.antigravityImageConcurrency.AcquireAccountImageSlot(ctx, account.ID, DefaultAntigravityImageMaxConcurrency, imgReqID)
+		if imgErr != nil || !imgAcquired {
+			if res.ReleaseFunc != nil {
+				res.ReleaseFunc()
+			}
+			return &AcquireResult{Acquired: false}, imgErr
+		}
+		origRelease := res.ReleaseFunc
+		imgCache := s.antigravityImageConcurrency
+		accountID := account.ID
+		var releaseOnce sync.Once
+		res.ReleaseFunc = func() {
+			releaseOnce.Do(func() {
+				releaseCtx, cancel := context.WithTimeout(context.Background(), antigravityImageReleaseTimeout)
+				defer cancel()
+				if relErr := imgCache.ReleaseAccountImageSlot(releaseCtx, accountID, imgReqID); relErr != nil {
+					slog.Debug("antigravity_image_slot_release_failed", "account_id", accountID, "error", relErr)
+				}
+				if origRelease != nil {
+					origRelease()
+				}
+			})
+		}
+	}
+	return res, nil
+}
+
+// capTopSchedulingCandidates samples at most limit candidates in ascending
+// Priority order, rotating within the boundary priority bucket so large pools
+// (500-2,000+ accounts) cap GetAccountsLoadBatch to <= 64 accounts per request
+// while preserving strict priority precedence and even spread across requests.
+func capTopSchedulingCandidates(candidates []*Account, limit int, offset uint64) []*Account {
+	if limit <= 0 || len(candidates) <= limit {
+		return candidates
+	}
+	byPriority := make(map[int][]*Account)
+	priorities := make([]int, 0, 8)
+	for _, acc := range candidates {
+		if acc == nil {
+			continue
+		}
+		if _, exists := byPriority[acc.Priority]; !exists {
+			priorities = append(priorities, acc.Priority)
+		}
+		byPriority[acc.Priority] = append(byPriority[acc.Priority], acc)
+	}
+	sort.Ints(priorities)
+
+	out := make([]*Account, 0, limit)
+	for _, pri := range priorities {
+		bucket := byPriority[pri]
+		need := limit - len(out)
+		if need <= 0 {
+			break
+		}
+		if len(bucket) <= need {
+			out = append(out, bucket...)
+			continue
+		}
+		n := len(bucket)
+		start := int((offset * uint64(limit)) % uint64(n))
+		for i := 0; i < need; i++ {
+			out = append(out, bucket[(start+i)%n])
+		}
+		break
+	}
+	return out
+}
+
+type antigravityQuotaEval struct {
+	knownExhausted bool
+	hasRemaining   bool
+	remainingPct   float64 // [0, 1], neutral 0.5 when unknown
+	hasEDF         bool
+	edfSlice       time.Time
+}
+
+func evaluateAntigravityQuotaWindows(windows []AccountQuotaWindow, targetBucket string, now time.Time) antigravityQuotaEval {
+	eval := antigravityQuotaEval{remainingPct: 0.5}
+	if len(windows) == 0 || targetBucket == "" {
+		return eval
+	}
+
+	exactTypes := make(map[string]struct{}, 2)
+	matched := make([]AccountQuotaWindow, 0, 2)
+	for _, w := range windows {
+		if w.BucketKey == targetBucket {
+			matched = append(matched, w)
+			exactTypes[w.WindowType] = struct{}{}
+		}
+	}
+	if isGeminiFamilyBucket(targetBucket) {
+		for _, w := range windows {
+			if w.BucketKey == AntigravityBucketGemini {
+				if _, covered := exactTypes[w.WindowType]; !covered {
+					matched = append(matched, w)
+				}
+			}
+		}
+	}
+	if len(matched) == 0 {
+		return eval
+	}
+
+	for _, w := range matched {
+		// Proto3 zero-value safety: unknown windows must NEVER be treated as exhausted or EDF-promoted.
+		if !w.Known || w.RemainingFraction == nil {
+			continue
+		}
+		rem := *w.RemainingFraction
+		// Already reset in the past: treat as recovered rather than exhausted or expiring.
+		if w.ResetAt != nil && !w.ResetAt.After(now) {
+			if !eval.hasRemaining || 1.0 < eval.remainingPct {
+				eval.remainingPct = 1.0
+				eval.hasRemaining = true
+			}
+			continue
+		}
+		if rem <= 0 && w.ResetAt != nil && w.ResetAt.After(now) {
+			eval.knownExhausted = true
+		}
+		clamped := rem
+		if clamped < 0 {
+			clamped = 0
+		} else if clamped > 1 {
+			clamped = 1
+		}
+		if !eval.hasRemaining || clamped < eval.remainingPct {
+			eval.remainingPct = clamped
+			eval.hasRemaining = true
+		}
+
+		// 15-minute EDF time-slice promotion for expiring known windows with remaining > 10%.
+		if w.ResetAt != nil && rem > antigravityEDFMinRemaining {
+			ttl := w.ResetAt.Sub(now)
+			qualifies := (w.WindowType == QuotaWindowTypeWeekly && ttl > 0 && ttl <= antigravityEDFWeeklyHorizon) ||
+				(w.WindowType == QuotaWindowType5h && ttl > 0 && ttl <= antigravityEDF5hHorizon)
+			if qualifies {
+				slice := w.ResetAt.UTC().Truncate(antigravityEDFSliceDuration)
+				if !eval.hasEDF || slice.Before(eval.edfSlice) {
+					eval.hasEDF = true
+					eval.edfSlice = slice
+				}
+			}
+		}
+	}
+	return eval
+}
+
+// sampleAndFilterCandidatesByQuotaWindow caps candidates to Top-64 before Redis
+// load queries, prefetches Antigravity quota windows via QuotaWindowStore in a
+// single pipeline (<= 64 HGETALLs), and filters out known-exhausted candidates.
+// If an entire Top-64 slice happens to be known-exhausted while additional
+// candidates remain, it advances to the next bounded slice of <= 64 candidates.
+func (s *GatewayService) sampleAndFilterCandidatesByQuotaWindow(
+	ctx context.Context,
+	candidates []*Account,
+	requestedModel string,
+) ([]*Account, map[int64]antigravityQuotaEval) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	offset := s.nextTopCandidateOffset()
+	if s == nil || s.quotaWindowStore == nil {
+		return capTopSchedulingCandidates(candidates, maxSchedulingLoadBatchCandidates, offset), nil
+	}
+
+	remaining := candidates
+	now := time.Now()
+	for len(remaining) > 0 {
+		batch := capTopSchedulingCandidates(remaining, maxSchedulingLoadBatchCandidates, offset)
+		agIDs := make([]int64, 0, len(batch))
+		for _, acc := range batch {
+			if acc != nil && acc.Platform == PlatformAntigravity && acc.ID > 0 {
+				agIDs = append(agIDs, acc.ID)
+			}
+		}
+		if len(agIDs) == 0 {
+			return batch, nil
+		}
+
+		windowsByAccount, err := s.quotaWindowStore.GetQuotaWindowsBatch(ctx, agIDs)
+		if err != nil {
+			// Fail-open on transient Redis/store errors.
+			return batch, nil
+		}
+
+		evals := make(map[int64]antigravityQuotaEval, len(agIDs))
+		surviving := make([]*Account, 0, len(batch))
+		checkedIDs := make(map[int64]struct{}, len(batch))
+		for _, acc := range batch {
+			if acc == nil {
+				continue
+			}
+			checkedIDs[acc.ID] = struct{}{}
+			if acc.Platform != PlatformAntigravity {
+				surviving = append(surviving, acc)
+				continue
+			}
+			bucket := resolveAntigravityBucketForRequest(ctx, acc, requestedModel)
+			eval := evaluateAntigravityQuotaWindows(windowsByAccount[acc.ID], bucket, now)
+			if eval.knownExhausted {
+				continue
+			}
+			evals[acc.ID] = eval
+			surviving = append(surviving, acc)
+		}
+		if len(surviving) > 0 || len(remaining) <= maxSchedulingLoadBatchCandidates {
+			return surviving, evals
+		}
+
+		// Entire Top-64 batch was known-exhausted; advance to unchecked candidates.
+		nextRemaining := make([]*Account, 0, len(remaining)-len(checkedIDs))
+		for _, acc := range remaining {
+			if acc == nil {
+				continue
+			}
+			if _, checked := checkedIDs[acc.ID]; !checked {
+				nextRemaining = append(nextRemaining, acc)
+			}
+		}
+		remaining = nextRemaining
+	}
+	return nil, nil
+}
+
+func antigravityTierBonus(acc *Account) float64 {
+	if acc == nil {
+		return 0.0
+	}
+	candidates := []string{
+		acc.GetCredential("plan_type"),
+		acc.GetCredential("tier_id"),
+		acc.getExtraString("plan_type"),
+		acc.getExtraString("tier"),
+		acc.getExtraString("subscription_tier"),
+	}
+	for _, raw := range candidates {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		plan := strings.ToLower(strings.TrimSpace(antigravity.TierIDToPlanType(trimmed)))
+		switch {
+		case strings.Contains(plan, "ultra"):
+			return 1.0
+		case strings.Contains(plan, "pro"):
+			return 0.6
+		case strings.Contains(plan, "free"):
+			return 0.0
+		}
+	}
+	return 0.0
+}
+
+// weightedP2CScore computes the composite candidate score in [0, 1] (higher is better):
+//   - LoadRate (idle ratio): 50%
+//   - remainingPct:          35%
+//   - tierBonus:             15%
+func weightedP2CScore(item accountWithLoad, eval antigravityQuotaEval) float64 {
+	loadRate := 0
+	if item.loadInfo != nil {
+		loadRate = item.loadInfo.LoadRate
+	}
+	loadScore := 1.0 - float64(loadRate)/100.0
+	if loadScore < 0 {
+		loadScore = 0
+	} else if loadScore > 1 {
+		loadScore = 1
+	}
+
+	remScore := eval.remainingPct
+	if !eval.hasRemaining {
+		remScore = 0.5
+	}
+	if remScore < 0 {
+		remScore = 0
+	} else if remScore > 1 {
+		remScore = 1
+	}
+
+	tierBonus := antigravityTierBonus(item.account)
+	return 0.50*loadScore + 0.35*remScore + 0.15*tierBonus
+}
+
+func dynamicP2CWindowSize(poolLen int) int {
+	if poolLen <= 0 {
+		return 0
+	}
+	k := poolLen / 4
+	if k < antigravityP2CMinWindow {
+		k = antigravityP2CMinWindow
+	}
+	if k > antigravityP2CMaxWindow {
+		k = antigravityP2CMaxWindow
+	}
+	if k > poolLen {
+		k = poolLen
+	}
+	return k
+}
+
+func isOlderLastUsed(a, b *time.Time) bool {
+	switch {
+	case a == nil && b != nil:
+		return true
+	case a != nil && b == nil:
+		return false
+	case a == nil && b == nil:
+		return false
+	default:
+		return a.Before(*b)
+	}
+}
+
+func minPriorityPoolHasAntigravity(available []accountWithLoad) bool {
+	if len(available) == 0 {
+		return false
+	}
+	minPriority := available[0].account.Priority
+	for i := 1; i < len(available); i++ {
+		if available[i].account.Priority < minPriority {
+			minPriority = available[i].account.Priority
+		}
+	}
+	for _, item := range available {
+		if item.account.Priority == minPriority && item.account.Platform == PlatformAntigravity {
+			return true
+		}
+	}
+	return false
+}
+
+type indexedAccountCandidate struct {
+	availIdx int
+	item     accountWithLoad
+	eval     antigravityQuotaEval
+	score    float64
+}
+
+// selectByEDFAndWeightedP2C selects a candidate from available using:
+//  1. Minimum Priority tier
+//  2. 15-minute EDF time-slice bucketing for healthy expiring-quota accounts
+//  3. Dynamic P2C window K = clamp(len(pool)/4, 8, 64) with weighted P2C
+//     (LoadRate 50% + remainingPct 35% + tierBonus 15%)
+//
+// Returns the candidate's index in available so the caller can perform O(1) swap-remove on contention.
+func selectByEDFAndWeightedP2C(available []accountWithLoad, quotaEvals map[int64]antigravityQuotaEval) (int, *accountWithLoad) {
+	if len(available) == 0 {
+		return -1, nil
+	}
+	minPriority := available[0].account.Priority
+	for i := 1; i < len(available); i++ {
+		if available[i].account.Priority < minPriority {
+			minPriority = available[i].account.Priority
+		}
+	}
+
+	pool := make([]indexedAccountCandidate, 0, len(available))
+	hasEDF := false
+	var earliestSlice time.Time
+	for i, item := range available {
+		if item.account.Priority != minPriority {
+			continue
+		}
+		eval, ok := quotaEvals[item.account.ID]
+		if !ok {
+			eval = antigravityQuotaEval{remainingPct: 0.5}
+		}
+		if eval.hasEDF && item.account.IsHealthyLifecycle() {
+			if !hasEDF || eval.edfSlice.Before(earliestSlice) {
+				hasEDF = true
+				earliestSlice = eval.edfSlice
+			}
+		}
+		pool = append(pool, indexedAccountCandidate{
+			availIdx: i,
+			item:     item,
+			eval:     eval,
+			score:    weightedP2CScore(item, eval),
+		})
+	}
+	if len(pool) == 0 {
+		return -1, nil
+	}
+
+	if hasEDF {
+		edfPool := make([]indexedAccountCandidate, 0, len(pool))
+		for _, c := range pool {
+			if c.eval.hasEDF && c.item.account.IsHealthyLifecycle() && c.eval.edfSlice.Equal(earliestSlice) {
+				edfPool = append(edfPool, c)
+			}
+		}
+		if len(edfPool) > 0 {
+			pool = edfPool
+		}
+	}
+
+	if len(pool) == 1 {
+		idx := pool[0].availIdx
+		return idx, &available[idx]
+	}
+
+	sort.SliceStable(pool, func(i, j int) bool {
+		if pool[i].score != pool[j].score {
+			return pool[i].score > pool[j].score
+		}
+		return isOlderLastUsed(pool[i].item.account.LastUsedAt, pool[j].item.account.LastUsedAt)
+	})
+
+	k := dynamicP2CWindowSize(len(pool))
+	topK := pool[:k]
+	if len(topK) == 1 {
+		idx := topK[0].availIdx
+		return idx, &available[idx]
+	}
+
+	i := mathrand.Intn(len(topK))
+	j := mathrand.Intn(len(topK) - 1)
+	if j >= i {
+		j++
+	}
+	chosen := topK[i]
+	if topK[j].score > chosen.score || (topK[j].score == chosen.score && isOlderLastUsed(topK[j].item.account.LastUsedAt, chosen.item.account.LastUsedAt)) {
+		chosen = topK[j]
+	}
+	return chosen.availIdx, &available[chosen.availIdx]
+}
+
+// selectByLegacyTieredOrder preserves the existing non-Antigravity selection
+// pipeline (priority -> optional soonest reset -> min load rate -> LRU) while
+// returning the index in available for O(1) swap-remove on contention.
+func selectByLegacyTieredOrder(available []accountWithLoad, preferSoonestReset bool, preferOAuth bool) (int, *accountWithLoad) {
+	if len(available) == 0 {
+		return -1, nil
+	}
+	candidates := filterByMinPriority(available)
+	if preferSoonestReset {
+		candidates = filterBySoonestReset(candidates)
+	}
+	candidates = filterByMinLoadRate(candidates)
+	selected := selectByLRU(candidates, preferOAuth)
+	if selected == nil {
+		return -1, nil
+	}
+	for i := range available {
+		if available[i].account.ID == selected.account.ID {
+			return i, &available[i]
+		}
+	}
+	return -1, nil
+}
+
 type usageLogWindowStatsBatchProvider interface {
 	GetAccountWindowStatsBatch(ctx context.Context, accountIDs []int64, startTime time.Time) (map[int64]*usagestats.AccountStats, error)
 }
@@ -1696,31 +2247,75 @@ func rpmFromPrefetchContext(ctx context.Context, accountID int64) (int, bool) {
 
 // withRPMPrefetch 批量预取所有候选账号的 RPM 计数
 func (s *GatewayService) withRPMPrefetch(ctx context.Context, accounts []Account) context.Context {
-	if s.rpmCache == nil {
+	return s.withRPMPrefetchForModel(ctx, accounts, "")
+}
+
+// withRPMPrefetchForModel 批量预取候选账号的 RPM 计数：
+// - Anthropic OAuth/SetupToken：沿用 rpmCache.GetRPMBatch
+// - Antigravity：优先使用 bucketRPMCache.GetBucketRPMBatch(ctx, ids, AntigravityModelFamilyBucket(mappedModel))，
+//   bucketRPMCache 为 nil 时回退 rpmCache.GetRPMBatch。
+func (s *GatewayService) withRPMPrefetchForModel(ctx context.Context, accounts []Account, requestedModel string) context.Context {
+	if s == nil || (s.rpmCache == nil && s.bucketRPMCache == nil) || len(accounts) == 0 {
 		return ctx
 	}
 
-	var ids []int64
+	var legacyIDs []int64
+	bucketIDs := make(map[string][]int64)
 	for i := range accounts {
-		if accounts[i].IsAnthropicOAuthOrSetupToken() && accounts[i].GetBaseRPM() > 0 {
-			ids = append(ids, accounts[i].ID)
+		acc := &accounts[i]
+		if acc.GetBaseRPM() <= 0 {
+			continue
+		}
+		if acc.IsAnthropicOAuthOrSetupToken() {
+			legacyIDs = append(legacyIDs, acc.ID)
+			continue
+		}
+		if acc.Platform == PlatformAntigravity {
+			bucket := resolveAntigravityBucketForRequest(ctx, acc, requestedModel)
+			if s.bucketRPMCache != nil && bucket != "" {
+				bucketIDs[bucket] = append(bucketIDs[bucket], acc.ID)
+			} else if s.rpmCache != nil {
+				legacyIDs = append(legacyIDs, acc.ID)
+			}
 		}
 	}
-	if len(ids) == 0 {
+
+	if len(legacyIDs) == 0 && len(bucketIDs) == 0 {
 		return ctx
 	}
 
-	counts, err := s.rpmCache.GetRPMBatch(ctx, ids)
-	if err != nil {
-		return ctx // 失败开放
+	merged := make(map[int64]int, len(legacyIDs)+len(bucketIDs)*4)
+	if len(legacyIDs) > 0 && s.rpmCache != nil {
+		if counts, err := s.rpmCache.GetRPMBatch(ctx, legacyIDs); err == nil {
+			for id, c := range counts {
+				merged[id] = c
+			}
+		}
 	}
-	return context.WithValue(ctx, rpmPrefetchContextKey, counts)
+	if len(bucketIDs) > 0 && s.bucketRPMCache != nil {
+		for bucket, ids := range bucketIDs {
+			counts, err := s.bucketRPMCache.GetBucketRPMBatch(ctx, ids, bucket)
+			if err != nil {
+				continue // 失败开放
+			}
+			for id, c := range counts {
+				merged[id] = c
+			}
+		}
+	}
+	if len(merged) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, rpmPrefetchContextKey, merged)
 }
 
 // isAccountSchedulableForRPM 检查账号是否可根据 RPM 进行调度
-// 仅适用于 Anthropic OAuth/SetupToken 账号
+// 适用于 Anthropic OAuth/SetupToken 与 Antigravity 账号
 func (s *GatewayService) isAccountSchedulableForRPM(ctx context.Context, account *Account, isSticky bool) bool {
-	if !account.IsAnthropicOAuthOrSetupToken() {
+	if account == nil {
+		return true
+	}
+	if !account.IsAnthropicOAuthOrSetupToken() && account.Platform != PlatformAntigravity {
 		return true
 	}
 	baseRPM := account.GetBaseRPM()
@@ -1749,6 +2344,26 @@ func (s *GatewayService) isAccountSchedulableForRPM(ctx context.Context, account
 		return false
 	}
 	return true
+}
+
+// recordAntigravityBucketRPM 在 Antigravity 槽位获取/派发时递增模型家族桶 RPM 计数。
+func (s *GatewayService) recordAntigravityBucketRPM(ctx context.Context, account *Account, requestedModel string) {
+	if s == nil || account == nil || account.Platform != PlatformAntigravity || account.ID <= 0 {
+		return
+	}
+	if s.bucketRPMCache != nil {
+		if bucket := resolveAntigravityBucketForRequest(ctx, account, requestedModel); bucket != "" {
+			if _, err := s.bucketRPMCache.IncrementBucketRPM(ctx, account.ID, bucket); err != nil {
+				slog.Debug("antigravity_bucket_rpm_increment_failed", "account_id", account.ID, "bucket", bucket, "error", err)
+			}
+			return
+		}
+	}
+	if s.rpmCache != nil && account.GetBaseRPM() > 0 {
+		if _, err := s.rpmCache.IncrementRPM(ctx, account.ID); err != nil {
+			slog.Debug("antigravity_rpm_increment_failed", "account_id", account.ID, "error", err)
+		}
+	}
 }
 
 // IncrementAccountRPM increments the RPM counter for the given account.
@@ -2373,7 +2988,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 
 	// 批量预取窗口费用+RPM 计数，避免逐个账号查询（N+1）
 	ctx = s.withWindowCostPrefetch(ctx, accounts)
-	ctx = s.withRPMPrefetch(ctx, accounts)
+	ctx = s.withRPMPrefetchForModel(ctx, accounts, requestedModel)
 	ctx = s.withAntigravityModelCooldownPrefetch(ctx, accounts, requestedModel)
 
 	// 3. 按优先级+最久未用选择（考虑模型支持）
@@ -2639,7 +3254,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 
 	// 批量预取窗口费用+RPM 计数，避免逐个账号查询（N+1）
 	ctx = s.withWindowCostPrefetch(ctx, accounts)
-	ctx = s.withRPMPrefetch(ctx, accounts)
+	ctx = s.withRPMPrefetchForModel(ctx, accounts, requestedModel)
 	ctx = s.withAntigravityModelCooldownPrefetch(ctx, accounts, requestedModel)
 
 	// 3. 按优先级+最久未用选择（考虑模型支持和混合调度）

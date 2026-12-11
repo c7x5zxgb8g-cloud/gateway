@@ -2327,6 +2327,7 @@ type AccountMutation struct {
 	state_changed_at            *time.Time
 	warmup_until                *time.Time
 	quarantine_reason           *string
+	oauth_expires_at            *time.Time
 	clearedFields               map[string]struct{}
 	groups                      map[int64]struct{}
 	removedgroups               map[int64]struct{}
@@ -4165,6 +4166,55 @@ func (m *AccountMutation) ResetQuarantineReason() {
 	delete(m.clearedFields, account.FieldQuarantineReason)
 }
 
+// SetOauthExpiresAt sets the "oauth_expires_at" field.
+func (m *AccountMutation) SetOauthExpiresAt(t time.Time) {
+	m.oauth_expires_at = &t
+}
+
+// OauthExpiresAt returns the value of the "oauth_expires_at" field in the mutation.
+func (m *AccountMutation) OauthExpiresAt() (r time.Time, exists bool) {
+	v := m.oauth_expires_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldOauthExpiresAt returns the old "oauth_expires_at" field's value of the Account entity.
+// If the Account object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AccountMutation) OldOauthExpiresAt(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldOauthExpiresAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldOauthExpiresAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldOauthExpiresAt: %w", err)
+	}
+	return oldValue.OauthExpiresAt, nil
+}
+
+// ClearOauthExpiresAt clears the value of the "oauth_expires_at" field.
+func (m *AccountMutation) ClearOauthExpiresAt() {
+	m.oauth_expires_at = nil
+	m.clearedFields[account.FieldOauthExpiresAt] = struct{}{}
+}
+
+// OauthExpiresAtCleared returns if the "oauth_expires_at" field was cleared in this mutation.
+func (m *AccountMutation) OauthExpiresAtCleared() bool {
+	_, ok := m.clearedFields[account.FieldOauthExpiresAt]
+	return ok
+}
+
+// ResetOauthExpiresAt resets all changes to the "oauth_expires_at" field.
+func (m *AccountMutation) ResetOauthExpiresAt() {
+	m.oauth_expires_at = nil
+	delete(m.clearedFields, account.FieldOauthExpiresAt)
+}
+
 // AddGroupIDs adds the "groups" edge to the Group entity by ids.
 func (m *AccountMutation) AddGroupIDs(ids ...int64) {
 	if m.groups == nil {
@@ -4428,7 +4478,7 @@ func (m *AccountMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *AccountMutation) Fields() []string {
-	fields := make([]string, 0, 37)
+	fields := make([]string, 0, 38)
 	if m.created_at != nil {
 		fields = append(fields, account.FieldCreatedAt)
 	}
@@ -4540,6 +4590,9 @@ func (m *AccountMutation) Fields() []string {
 	if m.quarantine_reason != nil {
 		fields = append(fields, account.FieldQuarantineReason)
 	}
+	if m.oauth_expires_at != nil {
+		fields = append(fields, account.FieldOauthExpiresAt)
+	}
 	return fields
 }
 
@@ -4622,6 +4675,8 @@ func (m *AccountMutation) Field(name string) (ent.Value, bool) {
 		return m.WarmupUntil()
 	case account.FieldQuarantineReason:
 		return m.QuarantineReason()
+	case account.FieldOauthExpiresAt:
+		return m.OauthExpiresAt()
 	}
 	return nil, false
 }
@@ -4705,6 +4760,8 @@ func (m *AccountMutation) OldField(ctx context.Context, name string) (ent.Value,
 		return m.OldWarmupUntil(ctx)
 	case account.FieldQuarantineReason:
 		return m.OldQuarantineReason(ctx)
+	case account.FieldOauthExpiresAt:
+		return m.OldOauthExpiresAt(ctx)
 	}
 	return nil, fmt.Errorf("unknown Account field %s", name)
 }
@@ -4973,6 +5030,13 @@ func (m *AccountMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetQuarantineReason(v)
 		return nil
+	case account.FieldOauthExpiresAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetOauthExpiresAt(v)
+		return nil
 	}
 	return fmt.Errorf("unknown Account field %s", name)
 }
@@ -5147,6 +5211,9 @@ func (m *AccountMutation) ClearedFields() []string {
 	if m.FieldCleared(account.FieldQuarantineReason) {
 		fields = append(fields, account.FieldQuarantineReason)
 	}
+	if m.FieldCleared(account.FieldOauthExpiresAt) {
+		fields = append(fields, account.FieldOauthExpiresAt)
+	}
 	return fields
 }
 
@@ -5217,6 +5284,9 @@ func (m *AccountMutation) ClearField(name string) error {
 		return nil
 	case account.FieldQuarantineReason:
 		m.ClearQuarantineReason()
+		return nil
+	case account.FieldOauthExpiresAt:
+		m.ClearOauthExpiresAt()
 		return nil
 	}
 	return fmt.Errorf("unknown Account nullable field %s", name)
@@ -5336,6 +5406,9 @@ func (m *AccountMutation) ResetField(name string) error {
 		return nil
 	case account.FieldQuarantineReason:
 		m.ResetQuarantineReason()
+		return nil
+	case account.FieldOauthExpiresAt:
+		m.ResetOauthExpiresAt()
 		return nil
 	}
 	return fmt.Errorf("unknown Account field %s", name)

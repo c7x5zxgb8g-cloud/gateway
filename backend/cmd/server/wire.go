@@ -25,11 +25,12 @@ import (
 )
 
 type Application struct {
-	Server        *http.Server
-	PromptAudit   *securityaudit.PromptService
-	PluginManager *service.PluginManager
-	AccountFSM    *service.AccountFSMService
-	Cleanup       func()
+	Server               *http.Server
+	PromptAudit          *securityaudit.PromptService
+	PluginManager        *service.PluginManager
+	AccountFSM           *service.AccountFSMService
+	AntigravityQuotaSync *service.AntigravityQuotaSyncService
+	Cleanup              func()
 }
 
 func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
@@ -59,7 +60,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		provideCleanup,
 
 		// Application struct
-		wire.Struct(new(Application), "Server", "PromptAudit", "PluginManager", "AccountFSM", "Cleanup"),
+		wire.Struct(new(Application), "Server", "PromptAudit", "PluginManager", "AccountFSM", "AntigravityQuotaSync", "Cleanup"),
 	)
 	return nil, nil
 }
@@ -136,6 +137,7 @@ func provideCleanup(
 	promptAudit *securityaudit.PromptService,
 	pluginManager *service.PluginManager,
 	modelCooldownCache *repository.ModelCooldownCacheRepo,
+	antigravityQuotaSync *service.AntigravityQuotaSyncService,
 ) func() {
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -423,6 +425,12 @@ func provideCleanup(
 			{"ModelCooldownCacheRepo", func() error {
 				if modelCooldownCache != nil {
 					return modelCooldownCache.Close()
+				}
+				return nil
+			}},
+			{"AntigravityQuotaSyncService", func() error {
+				if antigravityQuotaSync != nil {
+					antigravityQuotaSync.Stop()
 				}
 				return nil
 			}},

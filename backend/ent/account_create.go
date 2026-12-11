@@ -503,6 +503,20 @@ func (_c *AccountCreate) SetNillableQuarantineReason(v *string) *AccountCreate {
 	return _c
 }
 
+// SetOauthExpiresAt sets the "oauth_expires_at" field.
+func (_c *AccountCreate) SetOauthExpiresAt(v time.Time) *AccountCreate {
+	_c.mutation.SetOauthExpiresAt(v)
+	return _c
+}
+
+// SetNillableOauthExpiresAt sets the "oauth_expires_at" field if the given value is not nil.
+func (_c *AccountCreate) SetNillableOauthExpiresAt(v *time.Time) *AccountCreate {
+	if v != nil {
+		_c.SetOauthExpiresAt(*v)
+	}
+	return _c
+}
+
 // AddGroupIDs adds the "groups" edge to the Group entity by IDs.
 func (_c *AccountCreate) AddGroupIDs(ids ...int64) *AccountCreate {
 	_c.mutation.AddGroupIDs(ids...)
@@ -944,6 +958,10 @@ func (_c *AccountCreate) createSpec() (*Account, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.QuarantineReason(); ok {
 		_spec.SetField(account.FieldQuarantineReason, field.TypeString, value)
 		_node.QuarantineReason = &value
+	}
+	if value, ok := _c.mutation.OauthExpiresAt(); ok {
+		_spec.SetField(account.FieldOauthExpiresAt, field.TypeTime, value)
+		_node.OauthExpiresAt = &value
 	}
 	if nodes := _c.mutation.GroupsIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
@@ -1668,6 +1686,24 @@ func (u *AccountUpsert) UpdateQuarantineReason() *AccountUpsert {
 // ClearQuarantineReason clears the value of the "quarantine_reason" field.
 func (u *AccountUpsert) ClearQuarantineReason() *AccountUpsert {
 	u.SetNull(account.FieldQuarantineReason)
+	return u
+}
+
+// SetOauthExpiresAt sets the "oauth_expires_at" field.
+func (u *AccountUpsert) SetOauthExpiresAt(v time.Time) *AccountUpsert {
+	u.Set(account.FieldOauthExpiresAt, v)
+	return u
+}
+
+// UpdateOauthExpiresAt sets the "oauth_expires_at" field to the value that was provided on create.
+func (u *AccountUpsert) UpdateOauthExpiresAt() *AccountUpsert {
+	u.SetExcluded(account.FieldOauthExpiresAt)
+	return u
+}
+
+// ClearOauthExpiresAt clears the value of the "oauth_expires_at" field.
+func (u *AccountUpsert) ClearOauthExpiresAt() *AccountUpsert {
+	u.SetNull(account.FieldOauthExpiresAt)
 	return u
 }
 
@@ -2399,6 +2435,27 @@ func (u *AccountUpsertOne) UpdateQuarantineReason() *AccountUpsertOne {
 func (u *AccountUpsertOne) ClearQuarantineReason() *AccountUpsertOne {
 	return u.Update(func(s *AccountUpsert) {
 		s.ClearQuarantineReason()
+	})
+}
+
+// SetOauthExpiresAt sets the "oauth_expires_at" field.
+func (u *AccountUpsertOne) SetOauthExpiresAt(v time.Time) *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetOauthExpiresAt(v)
+	})
+}
+
+// UpdateOauthExpiresAt sets the "oauth_expires_at" field to the value that was provided on create.
+func (u *AccountUpsertOne) UpdateOauthExpiresAt() *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateOauthExpiresAt()
+	})
+}
+
+// ClearOauthExpiresAt clears the value of the "oauth_expires_at" field.
+func (u *AccountUpsertOne) ClearOauthExpiresAt() *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.ClearOauthExpiresAt()
 	})
 }
 
@@ -3296,6 +3353,27 @@ func (u *AccountUpsertBulk) UpdateQuarantineReason() *AccountUpsertBulk {
 func (u *AccountUpsertBulk) ClearQuarantineReason() *AccountUpsertBulk {
 	return u.Update(func(s *AccountUpsert) {
 		s.ClearQuarantineReason()
+	})
+}
+
+// SetOauthExpiresAt sets the "oauth_expires_at" field.
+func (u *AccountUpsertBulk) SetOauthExpiresAt(v time.Time) *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetOauthExpiresAt(v)
+	})
+}
+
+// UpdateOauthExpiresAt sets the "oauth_expires_at" field to the value that was provided on create.
+func (u *AccountUpsertBulk) UpdateOauthExpiresAt() *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateOauthExpiresAt()
+	})
+}
+
+// ClearOauthExpiresAt clears the value of the "oauth_expires_at" field.
+func (u *AccountUpsertBulk) ClearOauthExpiresAt() *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.ClearOauthExpiresAt()
 	})
 }
 

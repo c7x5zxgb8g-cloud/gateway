@@ -272,6 +272,11 @@ type schedulerCache struct {
 	globalRevisionWriting atomic.Bool
 }
 
+var (
+	_ service.SchedulerCache               = (*schedulerCache)(nil)
+	_ service.SchedulerSnapshotIndexReader = (*schedulerCache)(nil)
+)
+
 // schedulerSnapshotEntry 是一个 bucket 的已解码快照。
 // revisions 依次是全局修订号与该 bucket 成员可能涉及的各平台修订号（见 schedulerSnapshotTagKeys）。
 // accounts 是按快照顺序排列的母本，发布后只读，指针不外泄；母本可以同时被多个条目引用。
@@ -285,6 +290,9 @@ type schedulerSnapshotEntry struct {
 	accounts     []*service.Account
 	payloads     []string
 	lastUsedKeys []string
+	// index 是快照加载时一次性构建的只读进程内索引（ByID O(1) 查找 + 按 Priority 升序分桶），
+	// 供热路径本地采样 Top-K 候选而无需全量扫描或复制。
+	index *service.SchedulerSnapshotIndex
 
 	lastUsed      atomic.Pointer[schedulerLastUsedValues]
 	lastUsedLoads singleflight.Group
@@ -361,6 +369,19 @@ func (c *schedulerCache) GetSnapshotValues(ctx context.Context, bucket service.S
 		return nil, false, err
 	}
 	return accounts, true, nil
+}
+
+// GetSnapshotIndex 返回 bucket 当前激活快照的只读进程内预构建索引（ByID + PriorityBuckets）。
+// 命中进程内快照时零解码、零全量账号复制，可直接用于 O(1) 粘性查找与 Top-K 优先级采样。
+func (c *schedulerCache) GetSnapshotIndex(ctx context.Context, bucket service.SchedulerBucket) (*service.SchedulerSnapshotIndex, bool, error) {
+	entry, err := c.snapshotEntry(ctx, bucket)
+	if err != nil {
+		return nil, false, err
+	}
+	if entry == nil || entry.index == nil {
+		return nil, false, nil
+	}
+	return entry.index, true, nil
 }
 
 // snapshotEntry 返回 bucket 当前可用的条目；nil 表示快照未命中。
@@ -514,9 +535,42 @@ func (c *schedulerCache) loadSnapshotEntry(ctx context.Context, bucket service.S
 		accounts:     masters,
 		payloads:     payloads,
 		lastUsedKeys: lastUsedKeys,
+		index:        buildSchedulerSnapshotIndex(masters),
 	}
 	c.storeSnapshotEntry(bucketKey, entry)
 	return entry, nil
+}
+
+// buildSchedulerSnapshotIndex 基于只读母本切片一次性构建进程内调度索引：
+//   - ByID: O(1) 按账号 ID 查找；
+//   - PriorityBuckets: 按 Priority 升序分桶（数值越小优先级越高），桶内保留快照原序。
+func buildSchedulerSnapshotIndex(masters []*service.Account) *service.SchedulerSnapshotIndex {
+	byID := make(map[int64]*service.Account, len(masters))
+	grouped := make(map[int][]*service.Account)
+	priorities := make([]int, 0, 8)
+	for _, acc := range masters {
+		if acc == nil {
+			continue
+		}
+		byID[acc.ID] = acc
+		if _, exists := grouped[acc.Priority]; !exists {
+			priorities = append(priorities, acc.Priority)
+		}
+		grouped[acc.Priority] = append(grouped[acc.Priority], acc)
+	}
+	slices.Sort(priorities)
+	buckets := make([]service.SchedulerPriorityBucket, len(priorities))
+	for i, p := range priorities {
+		buckets[i] = service.SchedulerPriorityBucket{
+			Priority: p,
+			Accounts: grouped[p],
+		}
+	}
+	return &service.SchedulerSnapshotIndex{
+		Accounts:        masters,
+		ByID:            byID,
+		PriorityBuckets: buckets,
+	}
 }
 
 func (e *schedulerSnapshotEntry) sameVersion(active string, revisions []string) bool {
@@ -1536,6 +1590,7 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 		Name:                    account.Name,
 		Platform:                account.Platform,
 		Type:                    account.Type,
+		ProxyID:                 account.ProxyID,
 		Concurrency:             account.Concurrency,
 		LoadFactor:              account.LoadFactor,
 		Priority:                account.Priority,
@@ -1555,6 +1610,12 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 		SessionWindowStatus:     account.SessionWindowStatus,
 		ParentAccountID:         account.ParentAccountID,
 		QuotaDimension:          account.QuotaDimension,
+		LifecycleState:          account.LifecycleState,
+		HealthScore:             account.HealthScore,
+		ConsecutiveFailures:     account.ConsecutiveFailures,
+		StateChangedAt:          account.StateChangedAt,
+		WarmupUntil:             account.WarmupUntil,
+		QuarantineReason:        account.QuarantineReason,
 		AccountGroups:           filterSchedulerAccountGroups(account.AccountGroups),
 		GroupIDs:                filterSchedulerGroupIDs(account.GroupIDs, account.AccountGroups),
 		Credentials:             filterSchedulerCredentials(account.Credentials),
@@ -1738,6 +1799,13 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"codex_7d_reset_at",
 		"codex_5h_reset_after_seconds",
 		"codex_7d_reset_after_seconds",
+		"codex_primary_used_percent",
+		"codex_primary_reset_after_seconds",
+		"codex_primary_window_minutes",
+		"codex_primary_over_secondary_percent",
+		"codex_secondary_used_percent",
+		"codex_secondary_reset_after_seconds",
+		"codex_secondary_window_minutes",
 		"codex_usage_updated_at",
 		"auto_pause_5h_threshold",
 		"auto_pause_7d_threshold",
@@ -1753,8 +1821,21 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		service.OpenAIAutoResetCredit7dDisabledExtraKey,
 		service.OpenAIAutoResetCreditStateExtraKey,
 		"model_rate_limits",
+		"allow_overages",
+		// PR-2 / PR-3 调度相关轻量元数据（严格白名单：剥离大体积非调度字段如缓存模型列表、原始配额转储、调试负载）。
+		service.AccountExtraTLSFPProfileIDKey,
+		service.AccountExtraTLSFingerprintProfileIDKey,
+		"enable_tls_fingerprint",
+		"tier",
+		"plan_type",
+		"subscription_tier",
+		service.AccountFSMExtraWarmupSuccessCount,
+		service.AccountFSMExtraSuspectRecoverySuccesses,
+		service.AccountFSMExtraInvalidGrantCount,
 		service.UpstreamBillingProbeExtraKey,
 		service.GrokMediaEligibleExtraKey,
+		"grok_sched_utilization",
+		"grok_sched_reset_at",
 		"grok_billing_snapshot",
 		"grok_usage_snapshot",
 	}

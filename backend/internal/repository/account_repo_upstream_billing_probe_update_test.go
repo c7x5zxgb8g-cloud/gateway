@@ -479,6 +479,6 @@ func updatedAccountRows(id int64, extra string) *sqlmock.Rows {
 		[]byte(`{"api_key":"sk-test"}`), []byte(extra), nil, nil, 1, nil, 1, 1.0,
 		service.StatusActive, nil, nil, nil, false, true, nil, nil, nil, nil, nil, nil,
 		nil, nil, nil, service.QuotaDimensionGlobal,
-		service.AccountLifecycleActive, 100, 0, now, nil, nil,
+		service.AccountLifecycleActive, 100, 0, now, nil, nil, nil,
 	)
 }

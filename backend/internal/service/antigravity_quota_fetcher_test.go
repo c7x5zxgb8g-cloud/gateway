@@ -50,8 +50,9 @@ func TestNormalizeTier(t *testing.T) {
 // buildUsageInfo
 // ---------------------------------------------------------------------------
 
-func aqfBoolPtr(v bool) *bool { return &v }
-func aqfIntPtr(v int) *int    { return &v }
+func aqfBoolPtr(v bool) *bool          { return &v }
+func aqfIntPtr(v int) *int             { return &v }
+func aqfFloat64Ptr(v float64) *float64 { return &v }
 
 func TestBuildUsageInfo_BasicModels(t *testing.T) {
 	fetcher := &AntigravityQuotaFetcher{}
@@ -60,7 +61,7 @@ func TestBuildUsageInfo_BasicModels(t *testing.T) {
 		Models: map[string]antigravity.ModelInfo{
 			"claude-sonnet-4-20250514": {
 				QuotaInfo: &antigravity.ModelQuotaInfo{
-					RemainingFraction: 0.75,
+					RemainingFraction: aqfFloat64Ptr(0.75),
 					ResetTime:         "2026-03-08T12:00:00Z",
 				},
 				DisplayName:      "Claude Sonnet 4",
@@ -77,7 +78,7 @@ func TestBuildUsageInfo_BasicModels(t *testing.T) {
 			},
 			"gemini-2.5-pro": {
 				QuotaInfo: &antigravity.ModelQuotaInfo{
-					RemainingFraction: 0.50,
+					RemainingFraction: aqfFloat64Ptr(0.50),
 					ResetTime:         "2026-03-08T15:00:00Z",
 				},
 				DisplayName:     "Gemini 2.5 Pro",
@@ -137,7 +138,7 @@ func TestBuildUsageInfo_DeprecatedModels(t *testing.T) {
 		Models: map[string]antigravity.ModelInfo{
 			"claude-sonnet-4-20250514": {
 				QuotaInfo: &antigravity.ModelQuotaInfo{
-					RemainingFraction: 1.0,
+					RemainingFraction: aqfFloat64Ptr(1.0),
 				},
 			},
 		},
@@ -160,7 +161,7 @@ func TestBuildUsageInfo_NoDeprecatedModels(t *testing.T) {
 	modelsResp := &antigravity.FetchAvailableModelsResponse{
 		Models: map[string]antigravity.ModelInfo{
 			"some-model": {
-				QuotaInfo: &antigravity.ModelQuotaInfo{RemainingFraction: 0.9},
+				QuotaInfo: &antigravity.ModelQuotaInfo{RemainingFraction: aqfFloat64Ptr(0.9)},
 			},
 		},
 	}
@@ -215,13 +216,13 @@ func TestBuildUsageInfo_FiveHourPriorityOrder(t *testing.T) {
 		Models: map[string]antigravity.ModelInfo{
 			"gemini-2.5-pro": {
 				QuotaInfo: &antigravity.ModelQuotaInfo{
-					RemainingFraction: 0.40,
+					RemainingFraction: aqfFloat64Ptr(0.40),
 					ResetTime:         "2026-03-08T18:00:00Z",
 				},
 			},
 			"claude-sonnet-4-20250514": {
 				QuotaInfo: &antigravity.ModelQuotaInfo{
-					RemainingFraction: 0.80,
+					RemainingFraction: aqfFloat64Ptr(0.80),
 					ResetTime:         "2026-03-08T12:00:00Z",
 				},
 			},
@@ -245,13 +246,13 @@ func TestBuildUsageInfo_FiveHourFallbackToClaude4(t *testing.T) {
 		Models: map[string]antigravity.ModelInfo{
 			"claude-sonnet-4": {
 				QuotaInfo: &antigravity.ModelQuotaInfo{
-					RemainingFraction: 0.60,
+					RemainingFraction: aqfFloat64Ptr(0.60),
 					ResetTime:         "2026-03-08T14:00:00Z",
 				},
 			},
 			"gemini-2.5-pro": {
 				QuotaInfo: &antigravity.ModelQuotaInfo{
-					RemainingFraction: 0.30,
+					RemainingFraction: aqfFloat64Ptr(0.30),
 				},
 			},
 		},
@@ -272,12 +273,12 @@ func TestBuildUsageInfo_FiveHourFallbackToGemini(t *testing.T) {
 		Models: map[string]antigravity.ModelInfo{
 			"gemini-2.5-pro": {
 				QuotaInfo: &antigravity.ModelQuotaInfo{
-					RemainingFraction: 0.30,
+					RemainingFraction: aqfFloat64Ptr(0.30),
 				},
 			},
 			"other-model": {
 				QuotaInfo: &antigravity.ModelQuotaInfo{
-					RemainingFraction: 0.90,
+					RemainingFraction: aqfFloat64Ptr(0.90),
 				},
 			},
 		},
@@ -298,7 +299,7 @@ func TestBuildUsageInfo_FiveHourNoPriorityModel(t *testing.T) {
 		Models: map[string]antigravity.ModelInfo{
 			"some-other-model": {
 				QuotaInfo: &antigravity.ModelQuotaInfo{
-					RemainingFraction: 0.50,
+					RemainingFraction: aqfFloat64Ptr(0.50),
 				},
 			},
 		},
@@ -316,7 +317,7 @@ func TestBuildUsageInfo_FiveHourWithEmptyResetTime(t *testing.T) {
 		Models: map[string]antigravity.ModelInfo{
 			"claude-sonnet-4-20250514": {
 				QuotaInfo: &antigravity.ModelQuotaInfo{
-					RemainingFraction: 0.50,
+					RemainingFraction: aqfFloat64Ptr(0.50),
 					ResetTime:         "", // empty reset time
 				},
 			},
@@ -337,7 +338,7 @@ func TestBuildUsageInfo_FullUtilization(t *testing.T) {
 		Models: map[string]antigravity.ModelInfo{
 			"claude-sonnet-4-20250514": {
 				QuotaInfo: &antigravity.ModelQuotaInfo{
-					RemainingFraction: 0.0, // fully used
+					RemainingFraction: aqfFloat64Ptr(0.0), // fully used
 					ResetTime:         "2026-03-08T12:00:00Z",
 				},
 			},
@@ -358,7 +359,7 @@ func TestBuildUsageInfo_ZeroUtilization(t *testing.T) {
 		Models: map[string]antigravity.ModelInfo{
 			"claude-sonnet-4-20250514": {
 				QuotaInfo: &antigravity.ModelQuotaInfo{
-					RemainingFraction: 1.0, // fully available
+					RemainingFraction: aqfFloat64Ptr(1.0), // fully available
 				},
 			},
 		},
@@ -384,7 +385,7 @@ func TestBuildUsageInfo_PreservesQuotaPrecision(t *testing.T) {
 			fetcher := &AntigravityQuotaFetcher{}
 			info := fetcher.buildUsageInfo(&antigravity.FetchAvailableModelsResponse{
 				Models: map[string]antigravity.ModelInfo{
-					"claude-sonnet-4-20250514": {QuotaInfo: &antigravity.ModelQuotaInfo{RemainingFraction: tt.remaining}},
+					"claude-sonnet-4-20250514": {QuotaInfo: &antigravity.ModelQuotaInfo{RemainingFraction: aqfFloat64Ptr(tt.remaining)}},
 				},
 			}, "", "", nil)
 			quota := info.AntigravityQuota["claude-sonnet-4-20250514"]
@@ -732,4 +733,83 @@ func TestFetchQuota_PaidAccountDoesNotFallbackToProdQuotaOnDailyFailure(t *testi
 	}, "")
 	require.Error(t, err)
 	require.Zero(t, prodQuotaHits, "paid account quota query must not silently fall back to prod")
+}
+
+func TestBuildUsageInfo_Proto3ZeroValueSemantics(t *testing.T) {
+	fetcher := &AntigravityQuotaFetcher{}
+	modelsResp := &antigravity.FetchAvailableModelsResponse{
+		Models: map[string]antigravity.ModelInfo{
+			// Proto3 omitted 0.0 WITH resetTime -> genuinely exhausted (100% used)
+			"claude-sonnet-4-6": {
+				QuotaInfo: &antigravity.ModelQuotaInfo{
+					RemainingFraction: nil,
+					ResetTime:         "2026-12-12T12:00:00Z",
+				},
+			},
+			// Proto3 omitted WITHOUT resetTime -> genuinely unknown (must NOT be marked 100% exhausted)
+			"gemini-3-flash": {
+				QuotaInfo: &antigravity.ModelQuotaInfo{
+					RemainingFraction: nil,
+					ResetTime:         "",
+				},
+			},
+		},
+	}
+
+	info := fetcher.buildUsageInfo(modelsResp, "", "", nil)
+
+	exhausted, ok := info.AntigravityQuota["claude-sonnet-4-6"]
+	require.True(t, ok, "omitted zero with resetTime must be recorded as known exhausted")
+	require.Equal(t, 100.0, exhausted.Utilization)
+	require.Equal(t, "2026-12-12T12:00:00Z", exhausted.ResetTime)
+
+	_, unknownPresent := info.AntigravityQuota["gemini-3-flash"]
+	require.False(t, unknownPresent, "omitted fraction without resetTime must NOT falsely mark exhausted")
+
+	require.NotNil(t, info.FiveHour)
+	require.Equal(t, 100.0, info.FiveHour.Utilization)
+
+	// When only an unknown priority model exists, FiveHour must remain nil (not 100% exhausted).
+	unknownOnly := fetcher.buildUsageInfo(&antigravity.FetchAvailableModelsResponse{
+		Models: map[string]antigravity.ModelInfo{
+			"claude-sonnet-4-6": {
+				QuotaInfo: &antigravity.ModelQuotaInfo{
+					RemainingFraction: nil,
+					ResetTime:         "",
+				},
+			},
+		},
+	}, "", "", nil)
+	require.Nil(t, unknownOnly.FiveHour)
+	require.Empty(t, unknownOnly.AntigravityQuota)
+}
+
+func TestBuildAntigravityQuotaGroups_Proto3ZeroValueSemantics(t *testing.T) {
+	summary := &antigravity.QuotaSummaryResponse{
+		Groups: []antigravity.QuotaSummaryGroup{
+			{
+				DisplayName: "Gemini Models",
+				Buckets: []antigravity.QuotaSummaryBucket{
+					// Omitted zero with resetTime -> truly exhausted (100% used)
+					{BucketID: "gemini-5h", Window: "5h", ResetTime: "2026-12-12T12:00:00Z", RemainingFraction: nil},
+					// Omitted without resetTime -> genuinely unknown (skipped)
+					{BucketID: "gemini-weekly", Window: "weekly", ResetTime: "", RemainingFraction: nil},
+				},
+			},
+			{
+				DisplayName: "Unknown Only Group",
+				Buckets: []antigravity.QuotaSummaryBucket{
+					{BucketID: "3p-5h", Window: "5h", ResetTime: "", RemainingFraction: nil},
+				},
+			},
+		},
+	}
+
+	groups := buildAntigravityQuotaGroups(summary)
+	require.Len(t, groups, 1, "group with only unknown buckets must be skipped")
+	require.Equal(t, "gemini", groups[0].Key)
+	require.Len(t, groups[0].Windows, 1)
+	require.Equal(t, "5h", groups[0].Windows[0].Window)
+	require.Equal(t, 100.0, groups[0].Windows[0].Utilization)
+	require.NotNil(t, groups[0].Windows[0].ResetsAt)
 }

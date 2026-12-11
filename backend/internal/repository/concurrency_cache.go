@@ -26,6 +26,9 @@ const (
 	// 并发槽位键前缀（有序集合）
 	// 格式: concurrency:account:{accountID}
 	accountSlotKeyPrefix = "concurrency:account:"
+	// Antigravity 生图专用并发槽位键前缀（有序集合，单 key 原子限流）
+	// 格式: concurrency:ag_img:{accountID}
+	accountImageSlotKeyPrefix = "concurrency:ag_img:"
 	// 格式: concurrency:user:{userID}
 	userSlotKeyPrefix = "concurrency:user:"
 	// 格式: concurrency:api_key:{apiKeyID}
@@ -330,6 +333,39 @@ var (
 		return 1
 	`)
 
+	// acquireImageSlotScript 原子抢占单个账号的 Antigravity 生图并发槽位。
+	// 严格单 key（仅 KEYS[1]），完全兼容 Redis Cluster。
+	// KEYS[1] = concurrency:ag_img:{accountID}
+	// ARGV[1] = maxConcurrency（默认 1）
+	// ARGV[2] = TTL（秒）
+	// ARGV[3] = requestID
+	acquireImageSlotScript = redis.NewScript(`
+		redis.replicate_commands()
+		local key = KEYS[1]
+		local maxConcurrency = tonumber(ARGV[1])
+		local ttl = tonumber(ARGV[2])
+		local requestID = ARGV[3]
+
+		local now = tonumber(redis.call('TIME')[1])
+		local expireBefore = now - ttl
+
+		redis.call('ZREMRANGEBYSCORE', key, '-inf', expireBefore)
+
+		if redis.call('ZSCORE', key, requestID) ~= false then
+			redis.call('ZADD', key, now, requestID)
+			redis.call('EXPIRE', key, ttl)
+			return 1
+		end
+
+		if redis.call('ZCARD', key) < maxConcurrency then
+			redis.call('ZADD', key, now, requestID)
+			redis.call('EXPIRE', key, ttl)
+			return 1
+		end
+
+		return 0
+	`)
+
 	// startupCleanupSlotScript 清理单个槽位 key 中非当前进程前缀的成员，避免 Redis Cluster CROSSSLOT。
 	// KEYS[1] 是有序集合键，ARGV[1] 是当前进程前缀，ARGV[2] 是槽位 TTL。
 	// 返回 {清除数量, 剩余成员数}，Go 侧据剩余数决定索引 member 去留，无需再回读槽位。
@@ -360,6 +396,8 @@ type concurrencyCache struct {
 	waitQueueTTLSeconds int // 等待队列过期时间（秒）
 }
 
+var _ service.AntigravityImageConcurrencyCache = (*concurrencyCache)(nil)
+
 // NewConcurrencyCache 创建并发控制缓存
 // slotTTLMinutes: 槽位过期时间（分钟），0 或负数使用默认值 15 分钟
 // waitQueueTTLSeconds: 等待队列过期时间（秒），0 或负数使用 slot TTL
@@ -380,6 +418,10 @@ func NewConcurrencyCache(rdb *redis.Client, slotTTLMinutes int, waitQueueTTLSeco
 // Helper functions for key generation
 func accountSlotKey(accountID int64) string {
 	return fmt.Sprintf("%s%d", accountSlotKeyPrefix, accountID)
+}
+
+func accountImageSlotKey(accountID int64) string {
+	return fmt.Sprintf("%s%d", accountImageSlotKeyPrefix, accountID)
 }
 
 func userSlotKey(userID int64) string {
@@ -414,11 +456,12 @@ func accountWaitKey(accountID int64) string {
 	return fmt.Sprintf("%s%d", accountWaitKeyPrefix, accountID)
 }
 
-// redisUnixSeconds 统一使用 Redis 服务器时间，避免多实例本地时钟漂移导致索引提前/延后过期。
+// redisUnixSeconds 统一使用 30s 校准的 Redis 服务器时间偏移，热路径零 TIME 往返，
+// 同时避免多实例本地时钟漂移导致索引提前/延后过期。
 func (c *concurrencyCache) redisUnixSeconds(ctx context.Context) (int64, error) {
-	now, err := c.rdb.Time(ctx).Result()
+	now, err := redisNow(ctx, c.rdb)
 	if err != nil {
-		return 0, fmt.Errorf("redis TIME: %w", err)
+		return 0, err
 	}
 	return now.Unix(), nil
 }
@@ -662,33 +705,78 @@ func (c *concurrencyCache) GetAccountConcurrency(ctx context.Context, accountID 
 	return result, nil
 }
 
+// Antigravity dedicated image concurrency slot operations (concurrency:ag_img:{accountID})
+
+func (c *concurrencyCache) AcquireAccountImageSlot(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
+	if c == nil || c.rdb == nil || accountID <= 0 || requestID == "" {
+		return false, nil
+	}
+	if maxConcurrency <= 0 {
+		maxConcurrency = service.DefaultAntigravityImageMaxConcurrency
+	}
+	result, err := acquireImageSlotScript.Run(
+		ctx,
+		c.rdb,
+		[]string{accountImageSlotKey(accountID)},
+		maxConcurrency,
+		c.slotTTLSeconds,
+		requestID,
+	).Int()
+	if err != nil {
+		return false, err
+	}
+	return result == 1, nil
+}
+
+func (c *concurrencyCache) ReleaseAccountImageSlot(ctx context.Context, accountID int64, requestID string) error {
+	if c == nil || c.rdb == nil || accountID <= 0 || requestID == "" {
+		return nil
+	}
+	return c.rdb.ZRem(ctx, accountImageSlotKey(accountID), requestID).Err()
+}
+
+func (c *concurrencyCache) GetAccountImageConcurrency(ctx context.Context, accountID int64) (int, error) {
+	if c == nil || c.rdb == nil || accountID <= 0 {
+		return 0, nil
+	}
+	now, err := redisNow(ctx, c.rdb)
+	if err != nil {
+		return 0, err
+	}
+	cutoffMin := "(" + strconv.FormatInt(now.Unix()-int64(c.slotTTLSeconds), 10)
+	count, err := c.rdb.ZCount(ctx, accountImageSlotKey(accountID), cutoffMin, "+inf").Result()
+	if err != nil {
+		return 0, err
+	}
+	return int(count), nil
+}
+
 func (c *concurrencyCache) GetAccountConcurrencyBatch(ctx context.Context, accountIDs []int64) (map[int64]int, error) {
 	if len(accountIDs) == 0 {
 		return map[int64]int{}, nil
 	}
 
-	now, err := c.rdb.Time(ctx).Result()
+	now, err := redisNow(ctx, c.rdb)
 	if err != nil {
-		return nil, fmt.Errorf("redis TIME: %w", err)
+		return nil, err
 	}
-	cutoffTime := now.Unix() - int64(c.slotTTLSeconds)
+	slotMin := "(" + strconv.FormatInt(now.Unix()-int64(c.slotTTLSeconds), 10)
+	liveMin := "(" + strconv.FormatInt(now.Unix()-liveLeaseTTLSeconds, 10)
 
 	pipe := c.rdb.Pipeline()
 	type accountCmd struct {
 		accountID int64
-		zcardCmd  *redis.IntCmd
+		zcountCmd *redis.IntCmd
 		liveCmd   *redis.IntCmd
 	}
 	cmds := make([]accountCmd, 0, len(accountIDs))
 	for _, accountID := range accountIDs {
 		slotKey := accountSlotKeyPrefix + strconv.FormatInt(accountID, 10)
 		liveKey := liveAccountSlotKeyPrefix + strconv.FormatInt(accountID, 10)
-		pipe.ZRemRangeByScore(ctx, slotKey, "-inf", strconv.FormatInt(cutoffTime, 10))
-		pipe.ZRemRangeByScore(ctx, liveKey, "-inf", strconv.FormatInt(now.Unix()-liveLeaseTTLSeconds, 10))
 		cmds = append(cmds, accountCmd{
 			accountID: accountID,
-			zcardCmd:  pipe.ZCard(ctx, slotKey),
-			liveCmd:   pipe.ZCard(ctx, liveKey),
+			zcountCmd: pipe.ZCount(ctx, slotKey, slotMin, "+inf"),
+			liveCmd:   pipe.ZCount(ctx, liveKey, liveMin, "+inf"),
 		})
 	}
 
@@ -698,7 +786,7 @@ func (c *concurrencyCache) GetAccountConcurrencyBatch(ctx context.Context, accou
 
 	result := make(map[int64]int, len(accountIDs))
 	for _, cmd := range cmds {
-		result[cmd.accountID] = int(cmd.zcardCmd.Val() + cmd.liveCmd.Val())
+		result[cmd.accountID] = int(cmd.zcountCmd.Val() + cmd.liveCmd.Val())
 	}
 	return result, nil
 }
@@ -848,28 +936,27 @@ func (c *concurrencyCache) GetAPIKeyConcurrencyBatch(ctx context.Context, apiKey
 		return map[int64]int{}, nil
 	}
 
-	now, err := c.rdb.Time(ctx).Result()
+	now, err := redisNow(ctx, c.rdb)
 	if err != nil {
-		return nil, fmt.Errorf("redis TIME: %w", err)
+		return nil, err
 	}
-	cutoffTime := now.Unix() - int64(c.slotTTLSeconds)
+	slotMin := "(" + strconv.FormatInt(now.Unix()-int64(c.slotTTLSeconds), 10)
+	liveMin := "(" + strconv.FormatInt(now.Unix()-liveLeaseTTLSeconds, 10)
 
 	pipe := c.rdb.Pipeline()
 	type apiKeyCmd struct {
-		apiKeyID int64
-		zcardCmd *redis.IntCmd
-		liveCmd  *redis.IntCmd
+		apiKeyID  int64
+		zcountCmd *redis.IntCmd
+		liveCmd   *redis.IntCmd
 	}
 	cmds := make([]apiKeyCmd, 0, len(apiKeyIDs))
 	for _, apiKeyID := range apiKeyIDs {
 		slotKey := apiKeySlotKeyPrefix + strconv.FormatInt(apiKeyID, 10)
 		liveKey := liveAPIKeySlotKeyPrefix + strconv.FormatInt(apiKeyID, 10)
-		pipe.ZRemRangeByScore(ctx, slotKey, "-inf", strconv.FormatInt(cutoffTime, 10))
-		pipe.ZRemRangeByScore(ctx, liveKey, "-inf", strconv.FormatInt(now.Unix()-liveLeaseTTLSeconds, 10))
 		cmds = append(cmds, apiKeyCmd{
-			apiKeyID: apiKeyID,
-			zcardCmd: pipe.ZCard(ctx, slotKey),
-			liveCmd:  pipe.ZCard(ctx, liveKey),
+			apiKeyID:  apiKeyID,
+			zcountCmd: pipe.ZCount(ctx, slotKey, slotMin, "+inf"),
+			liveCmd:   pipe.ZCount(ctx, liveKey, liveMin, "+inf"),
 		})
 	}
 
@@ -879,7 +966,7 @@ func (c *concurrencyCache) GetAPIKeyConcurrencyBatch(ctx context.Context, apiKey
 
 	result := make(map[int64]int, len(apiKeyIDs))
 	for _, cmd := range cmds {
-		result[cmd.apiKeyID] = int(cmd.zcardCmd.Val() + cmd.liveCmd.Val())
+		result[cmd.apiKeyID] = int(cmd.zcountCmd.Val() + cmd.liveCmd.Val())
 	}
 	return result, nil
 }
@@ -951,35 +1038,38 @@ func (c *concurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts []
 		return map[int64]*service.AccountLoadInfo{}, nil
 	}
 
-	// 使用 Pipeline 替代 Lua 脚本，兼容 Redis Cluster（Lua 内动态拼 key 会 CROSSSLOT）。
-	// 每个账号执行 3 个命令：ZREMRANGEBYSCORE（清理过期）、ZCARD（并发数）、GET（等待数）。
-	now, err := c.rdb.Time(ctx).Result()
+	// 纯读 Pipeline（兼容 Redis Cluster，零 MGET、零写命令）：
+	// 1. 使用 30s 校准的本地 Redis 时钟偏移，消除每请求 TIME 往返；
+	// 2. 使用 ZCOUNT (cutoff, +inf) 替代 2N 次 ZREMRANGEBYSCORE 写风暴 + ZCARD，
+	//    每个账号最多 3 个纯读命令（2×ZCOUNT + 1×GET）；过期槽位清理由后台
+	//    accountActiveIndexKey sweep 与写路径 acquireScript 负责。
+	now, err := redisNow(ctx, c.rdb)
 	if err != nil {
-		return nil, fmt.Errorf("redis TIME: %w", err)
+		return nil, err
 	}
-	cutoffTime := now.Unix() - int64(c.slotTTLSeconds)
+	slotMin := "(" + strconv.FormatInt(now.Unix()-int64(c.slotTTLSeconds), 10)
+	liveMin := "(" + strconv.FormatInt(now.Unix()-liveLeaseTTLSeconds, 10)
 
 	pipe := c.rdb.Pipeline()
 
 	type accountCmds struct {
 		id             int64
 		maxConcurrency int
-		zcardCmd       *redis.IntCmd
+		zcountCmd      *redis.IntCmd
 		liveCmd        *redis.IntCmd
 		getCmd         *redis.StringCmd
 	}
 	cmds := make([]accountCmds, 0, len(accounts))
 	for _, acc := range accounts {
-		slotKey := accountSlotKeyPrefix + strconv.FormatInt(acc.ID, 10)
-		liveKey := liveAccountSlotKeyPrefix + strconv.FormatInt(acc.ID, 10)
-		waitKey := accountWaitKeyPrefix + strconv.FormatInt(acc.ID, 10)
-		pipe.ZRemRangeByScore(ctx, slotKey, "-inf", strconv.FormatInt(cutoffTime, 10))
-		pipe.ZRemRangeByScore(ctx, liveKey, "-inf", strconv.FormatInt(now.Unix()-liveLeaseTTLSeconds, 10))
+		idText := strconv.FormatInt(acc.ID, 10)
+		slotKey := accountSlotKeyPrefix + idText
+		liveKey := liveAccountSlotKeyPrefix + idText
+		waitKey := accountWaitKeyPrefix + idText
 		ac := accountCmds{
 			id:             acc.ID,
 			maxConcurrency: acc.MaxConcurrency,
-			zcardCmd:       pipe.ZCard(ctx, slotKey),
-			liveCmd:        pipe.ZCard(ctx, liveKey),
+			zcountCmd:      pipe.ZCount(ctx, slotKey, slotMin, "+inf"),
+			liveCmd:        pipe.ZCount(ctx, liveKey, liveMin, "+inf"),
 			getCmd:         pipe.Get(ctx, waitKey),
 		}
 		cmds = append(cmds, ac)
@@ -991,7 +1081,7 @@ func (c *concurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts []
 
 	loadMap := make(map[int64]*service.AccountLoadInfo, len(accounts))
 	for _, ac := range cmds {
-		currentConcurrency := int(ac.zcardCmd.Val() + ac.liveCmd.Val())
+		currentConcurrency := int(ac.zcountCmd.Val() + ac.liveCmd.Val())
 		waitingCount := 0
 		if v, err := ac.getCmd.Int(); err == nil {
 			waitingCount = v
@@ -1016,34 +1106,34 @@ func (c *concurrencyCache) GetUsersLoadBatch(ctx context.Context, users []servic
 		return map[int64]*service.UserLoadInfo{}, nil
 	}
 
-	// 使用 Pipeline 替代 Lua 脚本，兼容 Redis Cluster。
-	now, err := c.rdb.Time(ctx).Result()
+	// 纯读 Pipeline（兼容 Redis Cluster，零 MGET、零写命令、热路径零 TIME）。
+	now, err := redisNow(ctx, c.rdb)
 	if err != nil {
-		return nil, fmt.Errorf("redis TIME: %w", err)
+		return nil, err
 	}
-	cutoffTime := now.Unix() - int64(c.slotTTLSeconds)
+	slotMin := "(" + strconv.FormatInt(now.Unix()-int64(c.slotTTLSeconds), 10)
+	liveMin := "(" + strconv.FormatInt(now.Unix()-liveLeaseTTLSeconds, 10)
 
 	pipe := c.rdb.Pipeline()
 
 	type userCmds struct {
 		id             int64
 		maxConcurrency int
-		zcardCmd       *redis.IntCmd
+		zcountCmd      *redis.IntCmd
 		liveCmd        *redis.IntCmd
 		getCmd         *redis.StringCmd
 	}
 	cmds := make([]userCmds, 0, len(users))
 	for _, u := range users {
-		slotKey := userSlotKeyPrefix + strconv.FormatInt(u.ID, 10)
-		liveKey := liveUserSlotKeyPrefix + strconv.FormatInt(u.ID, 10)
-		waitKey := waitQueueKeyPrefix + strconv.FormatInt(u.ID, 10)
-		pipe.ZRemRangeByScore(ctx, slotKey, "-inf", strconv.FormatInt(cutoffTime, 10))
-		pipe.ZRemRangeByScore(ctx, liveKey, "-inf", strconv.FormatInt(now.Unix()-liveLeaseTTLSeconds, 10))
+		idText := strconv.FormatInt(u.ID, 10)
+		slotKey := userSlotKeyPrefix + idText
+		liveKey := liveUserSlotKeyPrefix + idText
+		waitKey := waitQueueKeyPrefix + idText
 		uc := userCmds{
 			id:             u.ID,
 			maxConcurrency: u.MaxConcurrency,
-			zcardCmd:       pipe.ZCard(ctx, slotKey),
-			liveCmd:        pipe.ZCard(ctx, liveKey),
+			zcountCmd:      pipe.ZCount(ctx, slotKey, slotMin, "+inf"),
+			liveCmd:        pipe.ZCount(ctx, liveKey, liveMin, "+inf"),
 			getCmd:         pipe.Get(ctx, waitKey),
 		}
 		cmds = append(cmds, uc)
@@ -1055,7 +1145,7 @@ func (c *concurrencyCache) GetUsersLoadBatch(ctx context.Context, users []servic
 
 	loadMap := make(map[int64]*service.UserLoadInfo, len(users))
 	for _, uc := range cmds {
-		currentConcurrency := int(uc.zcardCmd.Val() + uc.liveCmd.Val())
+		currentConcurrency := int(uc.zcountCmd.Val() + uc.liveCmd.Val())
 		waitingCount := 0
 		if v, err := uc.getCmd.Int(); err == nil {
 			waitingCount = v

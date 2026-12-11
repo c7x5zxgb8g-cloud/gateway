@@ -265,6 +265,8 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 		if !s.setAntigravityModelRateLimits(p.ctx, p.accountRepo, p.account, modelName, p.prefix, resp.StatusCode, resetAt, false) {
 			p.handleError(p.ctx, p.prefix, p.account, resp.StatusCode, resp.Header, respBody, p.requestedModel, p.groupID, p.sessionHash, p.isStickySession)
 			logger.LegacyPrintf("service.antigravity_gateway", "%s status=%d rate_limited account=%d (no model mapping)", p.prefix, resp.StatusCode, p.account.ID)
+		} else if resp.StatusCode == http.StatusTooManyRequests && !resetAt.IsZero() {
+			s.scheduleQuotaSyncAfterResetAsync(p.ctx, p.account.ID, resetAt)
 		}
 		s.clearStickySession(p.ctx, p.groupID, p.sessionHash)
 
@@ -454,6 +456,9 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 
 		resetAt := time.Now().Add(rateLimitDuration)
 		s.setAntigravityModelRateLimits(p.ctx, p.accountRepo, p.account, modelName, p.prefix, resp.StatusCode, resetAt, true)
+		if resp.StatusCode == http.StatusTooManyRequests && !resetAt.IsZero() {
+			s.scheduleQuotaSyncAfterResetAsync(p.ctx, p.account.ID, resetAt)
+		}
 
 		// 清除粘性会话绑定，避免下次请求仍命中限流账号
 		s.clearStickySession(p.ctx, p.groupID, p.sessionHash)
@@ -714,6 +719,8 @@ func (s *AntigravityGatewayService) antigravityRetryLoop(p antigravityRetryLoopP
 		return truncateString(string(body), maxBytes)
 	}
 
+	retried401 := false
+
 urlFallbackLoop:
 	for urlIdx, baseURL := range availableURLs {
 		usedBaseURL = baseURL
@@ -785,6 +792,23 @@ urlFallbackLoop:
 			if resp.StatusCode >= 400 {
 				respBody := s.readUpstreamErrorBody(resp)
 				_ = resp.Body.Close()
+
+				// PR-5: HTTP 401 原地 singleflight 强制刷新并同号重放 1 次（保留 KV Cache）
+				if resp.StatusCode == http.StatusUnauthorized && !retried401 && s.tokenProvider != nil && p.account != nil {
+					retried401 = true
+					refreshCtx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
+					newToken, refreshErr := s.tokenProvider.ForceRefreshOn401(refreshCtx, p.account, p.accessToken)
+					cancel()
+					if refreshErr == nil && strings.TrimSpace(newToken) != "" {
+						logger.LegacyPrintf("service.antigravity_gateway", "%s status=401 force_refresh_success account=%d (replaying once in-place)",
+							p.prefix, p.account.ID)
+						p.accessToken = newToken
+						attempt--
+						continue
+					}
+					logger.LegacyPrintf("service.antigravity_gateway", "%s status=401 force_refresh_failed account=%d err=%v (proceeding with normal 401 handling)",
+						p.prefix, p.account.ID, refreshErr)
+				}
 
 				// 结构化 INSUFFICIENT_G1_CREDITS_BALANCE：立即写入 5h AICredits 硬冷却并切换账号
 				if failoverErr := s.HandleInsufficientG1CreditsBalance(p.ctx, p.account, resp.StatusCode, resp.Header, respBody, p.isStickySession); failoverErr != nil {
@@ -1306,6 +1330,26 @@ func (s *AntigravityGatewayService) reportAccountFSMOutcomeAsync(ctx context.Con
 	}()
 }
 
+// scheduleQuotaSyncAfterResetAsync non-blockingly schedules a targeted quota
+// refresh 5..30s after a 429 resetAt timestamp via AntigravityQuotaSyncService.
+func (s *AntigravityGatewayService) scheduleQuotaSyncAfterResetAsync(ctx context.Context, accountID int64, resetAt time.Time) {
+	if s == nil || s.quotaSyncService == nil || accountID <= 0 || resetAt.IsZero() {
+		return
+	}
+	syncSvc := s.quotaSyncService
+	parentCtx := context.Background()
+	if ctx != nil {
+		parentCtx = context.WithoutCancel(ctx)
+	}
+	go func() {
+		syncCtx, cancel := context.WithTimeout(parentCtx, 500*time.Millisecond)
+		defer cancel()
+		if err := syncSvc.ScheduleAfterReset(syncCtx, accountID, resetAt); err != nil {
+			logger.LegacyPrintf("service.antigravity_gateway", "[QuotaSync] schedule after reset failed account=%d reset_at=%s err=%v", accountID, resetAt.Format(time.RFC3339), err)
+		}
+	}()
+}
+
 // applyAntigravity429Cooldown 对 429/503 的账号执行冷却（p.handleError）。
 // 无原因、无重置时间的裸 429 每个请求最多冷却一个账号：它更可能由请求本身触发，
 // 不能让同一个请求把它碰到的每个账号都冷却掉。
@@ -1751,6 +1795,9 @@ func (s *AntigravityGatewayService) setModelRateLimitAndClearSession(p *handleMo
 		p.prefix, p.statusCode, info.ModelName, p.account.ID, info.RetryDelay)
 
 	s.setAntigravityModelRateLimits(p.ctx, s.accountRepo, p.account, info.ModelName, p.prefix, p.statusCode, resetAt, false)
+	if p.statusCode == http.StatusTooManyRequests && !resetAt.IsZero() {
+		s.scheduleQuotaSyncAfterResetAsync(p.ctx, p.account.ID, resetAt)
+	}
 
 	// 清除粘性会话绑定
 	if p.cache != nil && p.sessionHash != "" {
@@ -1854,6 +1901,9 @@ func (s *AntigravityGatewayService) handleUpstreamError(
 			if bodyResetAt := time.Unix(*bodyReset, 0); bodyResetAt.After(resetAt) {
 				resetAt = bodyResetAt
 			}
+		}
+		if !resetAt.IsZero() {
+			s.scheduleQuotaSyncAfterResetAsync(ctx, account.ID, resetAt)
 		}
 		if resetAt.IsZero() {
 			resetAt = now.Add(s.getDefaultRateLimitDuration())

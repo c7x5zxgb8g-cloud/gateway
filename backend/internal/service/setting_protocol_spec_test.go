@@ -315,13 +315,13 @@ func TestAntigravityQuotaFetcher_BuildUsageInfoUsesProtocolSpecAndPreservesLegac
 			Models: map[string]antigravity.ModelInfo{
 				"gemini-pro-agent": {
 					QuotaInfo: &antigravity.ModelQuotaInfo{
-						RemainingFraction: 0.80,
+						RemainingFraction: aqfFloat64Ptr(0.80),
 						ResetTime:         "2026-12-12T12:00:00Z",
 					},
 				},
 				"gemini-2.5-pro": {
 					QuotaInfo: &antigravity.ModelQuotaInfo{
-						RemainingFraction: 0.20,
+						RemainingFraction: aqfFloat64Ptr(0.20),
 						ResetTime:         "2026-12-12T15:00:00Z",
 					},
 				},
@@ -346,12 +346,12 @@ func TestAntigravityQuotaFetcher_BuildUsageInfoUsesProtocolSpecAndPreservesLegac
 			Models: map[string]antigravity.ModelInfo{
 				"gemini-4-carbon": {
 					QuotaInfo: &antigravity.ModelQuotaInfo{
-						RemainingFraction: 0.65,
+						RemainingFraction: aqfFloat64Ptr(0.65),
 					},
 				},
 				"gemini-2.5-pro": {
 					QuotaInfo: &antigravity.ModelQuotaInfo{
-						RemainingFraction: 0.10,
+						RemainingFraction: aqfFloat64Ptr(0.10),
 					},
 				},
 			},
@@ -368,7 +368,7 @@ func TestAntigravityQuotaFetcher_BuildUsageInfoUsesProtocolSpecAndPreservesLegac
 			Models: map[string]antigravity.ModelInfo{
 				"gemini-2.5-pro": {
 					QuotaInfo: &antigravity.ModelQuotaInfo{
-						RemainingFraction: 0.30,
+						RemainingFraction: aqfFloat64Ptr(0.30),
 					},
 				},
 			},

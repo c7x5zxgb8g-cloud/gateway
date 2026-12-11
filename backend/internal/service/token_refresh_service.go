@@ -2,9 +2,12 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,11 +21,15 @@ import (
 const tokenRefreshTempUnschedDuration = 10 * time.Minute
 
 const (
+	defaultTokenRefreshCheckInterval            = 1 * time.Minute
 	defaultTokenRefreshCandidatePageSize        = 200
 	maxTokenRefreshCandidatePageSize            = 1000
 	defaultTokenRefreshProviderConcurrency      = 4
+	defaultAntigravityTokenRefreshConcurrency   = 16
 	maxTokenRefreshProviderConcurrency          = 32
 	defaultTokenRefreshProviderQPS              = 2
+	defaultAntigravityTokenRefreshQPS           = 12
+	defaultAntigravityPerProxyQPS               = 2
 	maxTokenRefreshProviderQPS                  = 100
 	defaultTokenRefreshProviderFailureThreshold = 3
 	maxTokenRefreshProviderFailureThreshold     = 100
@@ -35,7 +42,150 @@ const (
 	defaultTokenRefreshCycleTimeout             = 4 * time.Minute
 	maxTokenRefreshCycleTimeout                 = time.Hour
 	defaultTokenRefreshCleanupTimeout           = 2 * time.Second
+
+	// AntigravityRefreshJitterExtraKey stores the per-account refresh jitter
+	// (seconds in [0, 300]) persisted on successful refresh to prevent
+	// synchronized expiration waves across 500+ accounts.
+	AntigravityRefreshJitterExtraKey = "refresh_jitter_sec"
+	antigravityMaxRefreshJitterSec   = 300
+	antigravityMaxRefreshJitter      = antigravityMaxRefreshJitterSec * time.Second
+
+	antigravityInvalidGrantTTL             = 3600 * time.Second
+	antigravityInvalidGrantThreshold       = 2
+	antigravityInvalidGrantRecheckCooldown = 2 * time.Minute
+	antigravityInvalidGrantKeyPrefix       = "ag:invalid_grant:"
 )
+
+// AntigravityInvalidGrantRedisKey returns the Redis Cluster-safe single key for
+// consecutive invalid_grant tracking (`ag:invalid_grant:{accountID}`).
+func AntigravityInvalidGrantRedisKey(accountID int64) string {
+	return antigravityInvalidGrantKeyPrefix + strconv.FormatInt(accountID, 10)
+}
+
+// InvalidGrantCounter tracks consecutive invalid_grant OAuth refresh failures
+// per account (single-key Redis INCR + EXPIRE 3600, DEL on refresh success).
+type InvalidGrantCounter interface {
+	Increment(ctx context.Context, accountID int64, ttl time.Duration) (int64, error)
+	Reset(ctx context.Context, accountID int64) error
+}
+
+type inMemoryInvalidGrantEntry struct {
+	count     int64
+	expiresAt time.Time
+}
+
+type inMemoryInvalidGrantCounter struct {
+	mu      sync.Mutex
+	entries map[int64]inMemoryInvalidGrantEntry
+}
+
+// NewInMemoryInvalidGrantCounter creates a thread-safe in-memory fallback
+// counter used when Redis is not configured.
+func NewInMemoryInvalidGrantCounter() InvalidGrantCounter {
+	return &inMemoryInvalidGrantCounter{
+		entries: make(map[int64]inMemoryInvalidGrantEntry),
+	}
+}
+
+func (c *inMemoryInvalidGrantCounter) Increment(_ context.Context, accountID int64, ttl time.Duration) (int64, error) {
+	if ttl <= 0 {
+		ttl = antigravityInvalidGrantTTL
+	}
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[int64]inMemoryInvalidGrantEntry)
+	}
+	entry := c.entries[accountID]
+	if !entry.expiresAt.IsZero() && now.After(entry.expiresAt) {
+		entry.count = 0
+	}
+	entry.count++
+	entry.expiresAt = now.Add(ttl)
+	c.entries[accountID] = entry
+	return entry.count, nil
+}
+
+func (c *inMemoryInvalidGrantCounter) Reset(_ context.Context, accountID int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.entries, accountID)
+	return nil
+}
+
+type jitteredAntigravityRefreshExecutor struct {
+	OAuthRefreshExecutor
+}
+
+func (e *jitteredAntigravityRefreshExecutor) NeedsRefresh(account *Account, refreshWindow time.Duration) bool {
+	if e == nil || e.OAuthRefreshExecutor == nil {
+		return false
+	}
+	if e.OAuthRefreshExecutor.NeedsRefresh(account, refreshWindow) {
+		return true
+	}
+	return antigravityNeedsJitteredRefresh(account, time.Now())
+}
+
+func antigravityNeedsJitteredRefresh(account *Account, now time.Time) bool {
+	if account == nil || account.Platform != PlatformAntigravity || account.Type != AccountTypeOAuth {
+		return false
+	}
+	jitterSec := extractRefreshJitterSec(account.Extra)
+	if jitterSec <= 0 {
+		return false
+	}
+	expiresAt := ExtractOAuthExpiresAt(account.Credentials)
+	if expiresAt == nil {
+		expiresAt = account.OAuthExpiresAt
+	}
+	if expiresAt == nil {
+		return false
+	}
+	effectiveWindow := antigravityRefreshWindow + time.Duration(jitterSec)*time.Second
+	return expiresAt.Sub(now) < effectiveWindow
+}
+
+func extractRefreshJitterSec(extra map[string]any) int {
+	if len(extra) == 0 {
+		return 0
+	}
+	raw, ok := extra[AntigravityRefreshJitterExtraKey]
+	if !ok || raw == nil {
+		return 0
+	}
+	var sec int
+	switch v := raw.(type) {
+	case int:
+		sec = v
+	case int64:
+		sec = int(v)
+	case int32:
+		sec = int(v)
+	case float64:
+		sec = int(v)
+	case float32:
+		sec = int(v)
+	case json.Number:
+		if parsed, err := v.Int64(); err == nil {
+			sec = int(parsed)
+		}
+	case string:
+		if parsed, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			sec = parsed
+		}
+	default:
+		return 0
+	}
+	if sec < 0 {
+		return 0
+	}
+	if sec > antigravityMaxRefreshJitterSec {
+		return antigravityMaxRefreshJitterSec
+	}
+	return sec
+}
 
 type tokenRefreshRegistration struct {
 	platform  string
@@ -55,35 +205,44 @@ type GrokOAuthRefreshMutationRepository interface {
 // TokenRefreshService OAuth token自动刷新服务
 // 定期检查并刷新即将过期的token
 type TokenRefreshService struct {
-	accountRepo      AccountRepository
-	candidatePager   OAuthRefreshCandidatePager
-	registrations    []tokenRefreshRegistration
-	refreshPolicy    BackgroundRefreshPolicy
-	cfg              *config.TokenRefreshConfig
-	cacheInvalidator TokenCacheInvalidator
-	schedulerCache   SchedulerCache   // 用于同步更新调度器缓存，解决 token 刷新后缓存不一致问题
-	tempUnschedCache TempUnschedCache // 用于清除 Redis 中的临时不可调度缓存
-	refreshAPI       *OAuthRefreshAPI // 统一刷新 API
-	runtimeBlocker   AccountRuntimeBlocker
+	accountRepo         AccountRepository
+	candidatePager      OAuthRefreshCandidatePager
+	dueRepo             OAuthRefreshDueRepository
+	registrations       []tokenRefreshRegistration
+	refreshPolicy       BackgroundRefreshPolicy
+	cfg                 *config.TokenRefreshConfig
+	cacheInvalidator    TokenCacheInvalidator
+	schedulerCache      SchedulerCache   // 用于同步更新调度器缓存，解决 token 刷新后缓存不一致问题
+	tempUnschedCache    TempUnschedCache // 用于清除 Redis 中的临时不可调度缓存
+	refreshAPI          *OAuthRefreshAPI // 统一刷新 API
+	runtimeBlocker      AccountRuntimeBlocker
+	fsmService          *AccountFSMService
+	invalidGrantCounter InvalidGrantCounter
 
 	// OpenAI / Antigravity privacy: 刷新成功后检查并设置隐私
 	privacyClientFactory      PrivacyClientFactory
 	proxyRepo                 ProxyRepository
 	antigravityPrivacyService *AntigravityPrivacyService
 
-	stopCh        chan struct{}
-	stopOnce      sync.Once
-	wg            sync.WaitGroup
-	runCtx        context.Context
-	runCancel     context.CancelFunc
-	candidateMu   sync.Mutex
-	afterID       int64
-	providerMu    sync.Mutex
-	providerGates map[string]*tokenRefreshRateGate
-	providerPools map[string]*tokenRefreshConcurrencyGate
+	stopCh                   chan struct{}
+	stopOnce                 sync.Once
+	wg                       sync.WaitGroup
+	runCtx                   context.Context
+	runCancel                context.CancelFunc
+	candidateMu              sync.Mutex
+	afterID                  int64
+	antigravityDueAfterID    int64
+	providerMu               sync.Mutex
+	providerGates            map[string]*tokenRefreshRateGate
+	providerPools            map[string]*tokenRefreshConcurrencyGate
+	proxyRateGates           map[int64]*tokenRefreshRateGate
+	localInvalidGrantOnce    sync.Once
+	localInvalidGrantCounter InvalidGrantCounter
 
-	// Test-only duration seam; production uses TokenRefreshConfig seconds.
-	attemptTimeoutOverride time.Duration
+	// Test-only seams; production uses TokenRefreshConfig seconds and defaults.
+	attemptTimeoutOverride    time.Duration
+	proxyRateIntervalOverride time.Duration
+	jitterRandFn              func(maxInclusive int) int
 }
 
 // NewTokenRefreshService 创建token刷新服务
@@ -118,12 +277,17 @@ func NewTokenRefreshService(
 	if pager, ok := accountRepo.(OAuthRefreshCandidatePager); ok {
 		s.candidatePager = pager
 	}
+	if dueRepo, ok := accountRepo.(OAuthRefreshDueRepository); ok {
+		s.dueRepo = dueRepo
+	}
 
 	openAIRefresher := NewOpenAITokenRefresher(openaiOAuthService, accountRepo)
 
 	claudeRefresher := NewClaudeTokenRefresher(oauthService)
 	geminiRefresher := NewGeminiTokenRefresher(geminiOAuthService)
-	agRefresher := NewAntigravityTokenRefresher(antigravityOAuthService)
+	agRefresher := &jitteredAntigravityRefreshExecutor{
+		OAuthRefreshExecutor: NewAntigravityTokenRefresher(antigravityOAuthService),
+	}
 	var grokOAuthService *GrokOAuthService
 	if len(grokOAuthServices) > 0 {
 		grokOAuthService = grokOAuthServices[0]
@@ -163,6 +327,87 @@ func (s *TokenRefreshService) setCandidateAfterID(afterID int64) {
 	s.candidateMu.Lock()
 	s.afterID = afterID
 	s.candidateMu.Unlock()
+}
+
+func (s *TokenRefreshService) dueAfterID() int64 {
+	s.candidateMu.Lock()
+	defer s.candidateMu.Unlock()
+	return s.antigravityDueAfterID
+}
+
+func (s *TokenRefreshService) setDueAfterID(afterID int64) {
+	s.candidateMu.Lock()
+	s.antigravityDueAfterID = afterID
+	s.candidateMu.Unlock()
+}
+
+// SetOAuthRefreshDueRepository injects the optional indexed due-candidate repository.
+func (s *TokenRefreshService) SetOAuthRefreshDueRepository(repo OAuthRefreshDueRepository) {
+	s.dueRepo = repo
+}
+
+// SetAccountFSMService injects the optional AccountFSMService used by the
+// consecutive-2 invalid_grant protection path (Suspect on 1st, Dead on 2nd).
+func (s *TokenRefreshService) SetAccountFSMService(fsm *AccountFSMService) {
+	s.fsmService = fsm
+}
+
+// SetInvalidGrantCounter injects the optional Redis-backed consecutive
+// invalid_grant counter (`ag:invalid_grant:{accountID}`). When nil, a
+// thread-safe in-memory counter is used automatically.
+func (s *TokenRefreshService) SetInvalidGrantCounter(counter InvalidGrantCounter) {
+	s.invalidGrantCounter = counter
+}
+
+func (s *TokenRefreshService) fallbackInvalidGrantCounter() InvalidGrantCounter {
+	s.localInvalidGrantOnce.Do(func() {
+		s.localInvalidGrantCounter = NewInMemoryInvalidGrantCounter()
+	})
+	return s.localInvalidGrantCounter
+}
+
+func (s *TokenRefreshService) incrementInvalidGrantCount(ctx context.Context, accountID int64) int64 {
+	if s.invalidGrantCounter != nil {
+		count, err := s.invalidGrantCounter.Increment(ctx, accountID, antigravityInvalidGrantTTL)
+		if err == nil {
+			return count
+		}
+		slog.Warn("token_refresh.invalid_grant_counter_degraded",
+			"account_id", accountID,
+			"error", err,
+		)
+	}
+	count, _ := s.fallbackInvalidGrantCounter().Increment(ctx, accountID, antigravityInvalidGrantTTL)
+	return count
+}
+
+func (s *TokenRefreshService) resetInvalidGrantCount(ctx context.Context, accountID int64) {
+	if accountID <= 0 {
+		return
+	}
+	if s.invalidGrantCounter != nil {
+		if err := s.invalidGrantCounter.Reset(ctx, accountID); err != nil {
+			slog.Warn("token_refresh.invalid_grant_reset_failed",
+				"account_id", accountID,
+				"error", err,
+			)
+		}
+	}
+	_ = s.fallbackInvalidGrantCounter().Reset(ctx, accountID)
+}
+
+func (s *TokenRefreshService) nextRefreshJitterSec() int {
+	if s != nil && s.jitterRandFn != nil {
+		v := s.jitterRandFn(antigravityMaxRefreshJitterSec)
+		if v < 0 {
+			return 0
+		}
+		if v > antigravityMaxRefreshJitterSec {
+			return antigravityMaxRefreshJitterSec
+		}
+		return v
+	}
+	return rand.IntN(antigravityMaxRefreshJitterSec + 1)
 }
 
 // SetPrivacyDeps 注入 OpenAI privacy opt-out 所需依赖
@@ -232,6 +477,13 @@ func (s *TokenRefreshService) Stop() {
 	slog.Info("token_refresh.service_stopped")
 }
 
+func (s *TokenRefreshService) checkInterval() time.Duration {
+	if s.cfg != nil && s.cfg.CheckIntervalMinutes >= 1 {
+		return time.Duration(s.cfg.CheckIntervalMinutes) * time.Minute
+	}
+	return defaultTokenRefreshCheckInterval
+}
+
 // refreshLoop 刷新循环
 func (s *TokenRefreshService) refreshLoop() {
 	defer s.wg.Done()
@@ -240,11 +492,8 @@ func (s *TokenRefreshService) refreshLoop() {
 		ctx = context.Background()
 	}
 
-	// 计算检查间隔
-	checkInterval := time.Duration(s.cfg.CheckIntervalMinutes) * time.Minute
-	if checkInterval < time.Minute {
-		checkInterval = 5 * time.Minute
-	}
+	// 计算检查间隔（默认 1 分钟以适配 500+ 账号规模）
+	checkInterval := s.checkInterval()
 
 	ticker := time.NewTicker(checkInterval)
 	defer ticker.Stop()
@@ -501,7 +750,11 @@ func (s *TokenRefreshService) processRefreshContext(parent context.Context) {
 	if pager == nil {
 		pager, _ = s.accountRepo.(OAuthRefreshCandidatePager)
 	}
-	if pager == nil {
+	dueRepo := s.dueRepo
+	if dueRepo == nil {
+		dueRepo, _ = s.accountRepo.(OAuthRefreshDueRepository)
+	}
+	if pager == nil && dueRepo == nil {
 		slog.Error("token_refresh.candidate_pager_missing")
 		return
 	}
@@ -525,61 +778,86 @@ func (s *TokenRefreshService) processRefreshContext(parent context.Context) {
 	}
 
 	stats := tokenRefreshPageStats{}
-	afterID := s.candidateAfterID()
-	for {
-		if ctx.Err() != nil {
-			slog.Warn("token_refresh.cycle_stopped", "error", ctx.Err(), "resume_after_id", afterID)
-			break
-		}
-		page, err := pager.ListOAuthRefreshCandidatePage(ctx, OAuthRefreshPageOptions{
-			Platforms:            platforms,
-			AfterID:              afterID,
-			Limit:                pageSize,
-			ActiveOnly:           true,
-			IncludeSetupToken:    true,
-			RequireRefreshToken:  true,
-			ExcludeRetryCooldown: true,
-		})
-		if err != nil {
-			slog.Error("token_refresh.list_accounts_failed", "error", err, "after_id", afterID)
-			break
-		}
-		if page == nil {
-			slog.Error("token_refresh.nil_candidate_page", "after_id", afterID)
-			break
-		}
-		accounts := page.Accounts
-		if !page.HasMore && page.NextAfterID == 0 && len(accounts) == 0 {
-			s.setCandidateAfterID(0)
-			break
-		}
-		if page.NextAfterID <= afterID {
-			slog.Error("token_refresh.invalid_candidate_page_metadata", "after_id", afterID)
-			break
-		}
-		if !isStrictlyIncreasingAccountPage(accounts, afterID) {
-			slog.Error("token_refresh.invalid_candidate_page", "after_id", afterID, "count", len(accounts))
-			break
-		}
 
-		pageStats := s.processCandidatePage(ctx, accounts, providerStates, refreshWindow)
-		stats.total += pageStats.total
-		stats.oauth += pageStats.oauth
-		stats.needsRefresh += pageStats.needsRefresh
-		stats.refreshed += pageStats.refreshed
-		stats.skipped += pageStats.skipped
-		stats.failed += pageStats.failed
+	// When the repository supports indexed oauth_expires_at pagination, scan
+	// Antigravity accounts via idx_accounts_oauth_refresh_due so 500+ accounts
+	// avoid full-table scans on every 1m cycle.
+	nonDuePlatforms := platforms
+	if dueRepo != nil && providerStates[PlatformAntigravity] != nil {
+		dueStats := s.processAntigravityDuePages(ctx, dueRepo, providerStates, refreshWindow, pageSize)
+		stats.total += dueStats.total
+		stats.oauth += dueStats.oauth
+		stats.needsRefresh += dueStats.needsRefresh
+		stats.refreshed += dueStats.refreshed
+		stats.skipped += dueStats.skipped
+		stats.failed += dueStats.failed
 
-		// Never advance past a partially processed page. Re-reading a page is
-		// safe because OAuthRefreshAPI re-reads DB state and checks expiry again.
-		if ctx.Err() != nil {
-			break
+		filtered := make([]string, 0, len(platforms))
+		for _, p := range platforms {
+			if p != PlatformAntigravity {
+				filtered = append(filtered, p)
+			}
 		}
-		afterID = page.NextAfterID
-		s.setCandidateAfterID(afterID)
-		if !page.HasMore {
-			s.setCandidateAfterID(0)
-			break
+		nonDuePlatforms = filtered
+	}
+
+	if pager != nil && len(nonDuePlatforms) > 0 {
+		afterID := s.candidateAfterID()
+		for {
+			if ctx.Err() != nil {
+				slog.Warn("token_refresh.cycle_stopped", "error", ctx.Err(), "resume_after_id", afterID)
+				break
+			}
+			page, err := pager.ListOAuthRefreshCandidatePage(ctx, OAuthRefreshPageOptions{
+				Platforms:            nonDuePlatforms,
+				AfterID:              afterID,
+				Limit:                pageSize,
+				ActiveOnly:           true,
+				IncludeSetupToken:    true,
+				RequireRefreshToken:  true,
+				ExcludeRetryCooldown: true,
+			})
+			if err != nil {
+				slog.Error("token_refresh.list_accounts_failed", "error", err, "after_id", afterID)
+				break
+			}
+			if page == nil {
+				slog.Error("token_refresh.nil_candidate_page", "after_id", afterID)
+				break
+			}
+			accounts := page.Accounts
+			if !page.HasMore && page.NextAfterID == 0 && len(accounts) == 0 {
+				s.setCandidateAfterID(0)
+				break
+			}
+			if page.NextAfterID <= afterID {
+				slog.Error("token_refresh.invalid_candidate_page_metadata", "after_id", afterID)
+				break
+			}
+			if !isStrictlyIncreasingAccountPage(accounts, afterID) {
+				slog.Error("token_refresh.invalid_candidate_page", "after_id", afterID, "count", len(accounts))
+				break
+			}
+
+			pageStats := s.processCandidatePage(ctx, accounts, providerStates, refreshWindow)
+			stats.total += pageStats.total
+			stats.oauth += pageStats.oauth
+			stats.needsRefresh += pageStats.needsRefresh
+			stats.refreshed += pageStats.refreshed
+			stats.skipped += pageStats.skipped
+			stats.failed += pageStats.failed
+
+			// Never advance past a partially processed page. Re-reading a page is
+			// safe because OAuthRefreshAPI re-reads DB state and checks expiry again.
+			if ctx.Err() != nil {
+				break
+			}
+			afterID = page.NextAfterID
+			s.setCandidateAfterID(afterID)
+			if !page.HasMore {
+				s.setCandidateAfterID(0)
+				break
+			}
 		}
 	}
 
@@ -594,6 +872,64 @@ func (s *TokenRefreshService) processRefreshContext(parent context.Context) {
 			"needs_refresh", stats.needsRefresh, "refreshed", stats.refreshed,
 			"skipped", stats.skipped, "failed", stats.failed)
 	}
+}
+
+func (s *TokenRefreshService) processAntigravityDuePages(
+	ctx context.Context,
+	dueRepo OAuthRefreshDueRepository,
+	providerStates map[string]*tokenRefreshProviderState,
+	refreshWindow time.Duration,
+	pageSize int,
+) tokenRefreshPageStats {
+	stats := tokenRefreshPageStats{}
+	expiresBefore := time.Now().Add(antigravityRefreshWindow + antigravityMaxRefreshJitter)
+	afterID := s.dueAfterID()
+	for {
+		if ctx.Err() != nil {
+			slog.Warn("token_refresh.antigravity_due_cycle_stopped", "error", ctx.Err(), "resume_after_id", afterID)
+			break
+		}
+		page, err := dueRepo.ListOAuthRefreshCandidatePageDue(ctx, PlatformAntigravity, expiresBefore, afterID, pageSize)
+		if err != nil {
+			slog.Error("token_refresh.list_antigravity_due_failed", "error", err, "after_id", afterID)
+			break
+		}
+		if page == nil {
+			slog.Error("token_refresh.nil_antigravity_due_page", "after_id", afterID)
+			break
+		}
+		accounts := page.Accounts
+		if !page.HasMore && page.NextAfterID == 0 && len(accounts) == 0 {
+			s.setDueAfterID(0)
+			break
+		}
+		if page.NextAfterID <= afterID {
+			slog.Error("token_refresh.invalid_antigravity_due_page_metadata", "after_id", afterID)
+			break
+		}
+		if !isStrictlyIncreasingAccountPage(accounts, afterID) {
+			slog.Error("token_refresh.invalid_antigravity_due_page", "after_id", afterID, "count", len(accounts))
+			break
+		}
+		pageStats := s.processCandidatePage(ctx, accounts, providerStates, refreshWindow)
+		stats.total += pageStats.total
+		stats.oauth += pageStats.oauth
+		stats.needsRefresh += pageStats.needsRefresh
+		stats.refreshed += pageStats.refreshed
+		stats.skipped += pageStats.skipped
+		stats.failed += pageStats.failed
+
+		if ctx.Err() != nil {
+			break
+		}
+		afterID = page.NextAfterID
+		s.setDueAfterID(afterID)
+		if !page.HasMore {
+			s.setDueAfterID(0)
+			break
+		}
+	}
+	return stats
 }
 
 func isStrictlyIncreasingAccountPage(accounts []Account, afterID int64) bool {
@@ -670,7 +1006,7 @@ func (s *TokenRefreshService) processProviderAccounts(
 	}
 	jobs := make(chan *Account, len(accounts))
 	results := make(chan refreshResult, len(accounts))
-	workerCount := s.providerConcurrency()
+	workerCount := s.providerConcurrencyFor(state.registration.platform)
 	if workerCount > len(accounts) {
 		workerCount = len(accounts)
 	}
@@ -724,15 +1060,29 @@ func (s *TokenRefreshService) candidatePageSize() int {
 }
 
 func (s *TokenRefreshService) providerConcurrency() int {
+	return s.providerConcurrencyFor("")
+}
+
+func (s *TokenRefreshService) providerConcurrencyFor(platform string) int {
 	if s.cfg != nil && s.cfg.ProviderConcurrency > 0 {
 		return min(s.cfg.ProviderConcurrency, maxTokenRefreshProviderConcurrency)
+	}
+	if platform == PlatformAntigravity {
+		return defaultAntigravityTokenRefreshConcurrency
 	}
 	return defaultTokenRefreshProviderConcurrency
 }
 
 func (s *TokenRefreshService) providerQPS() int {
+	return s.providerQPSFor("")
+}
+
+func (s *TokenRefreshService) providerQPSFor(platform string) int {
 	if s.cfg != nil && s.cfg.ProviderQPS > 0 {
 		return min(s.cfg.ProviderQPS, maxTokenRefreshProviderQPS)
+	}
+	if platform == PlatformAntigravity {
+		return defaultAntigravityTokenRefreshQPS
 	}
 	return defaultTokenRefreshProviderQPS
 }
@@ -749,7 +1099,7 @@ func (s *TokenRefreshService) providerRateGate(platform string) *tokenRefreshRat
 	if gate := s.providerGates[platform]; gate != nil {
 		return gate
 	}
-	gate := newTokenRefreshRateGate(s.providerQPS())
+	gate := newTokenRefreshRateGate(s.providerQPSFor(platform))
 	s.providerGates[platform] = gate
 	return gate
 }
@@ -767,8 +1117,29 @@ func (s *TokenRefreshService) providerConcurrencyGate(platform string) *tokenRef
 	if gate := s.providerPools[platform]; gate != nil {
 		return gate
 	}
-	gate := newTokenRefreshConcurrencyGate(s.providerConcurrency())
+	gate := newTokenRefreshConcurrencyGate(s.providerConcurrencyFor(platform))
 	s.providerPools[platform] = gate
+	return gate
+}
+
+// proxyRateGate returns the process-local per-proxy sub-limiter (default 2 QPS)
+// so refreshing 500+ Antigravity accounts never bursts a single egress IP.
+func (s *TokenRefreshService) proxyRateGate(proxyID int64) *tokenRefreshRateGate {
+	s.providerMu.Lock()
+	defer s.providerMu.Unlock()
+	if s.proxyRateGates == nil {
+		s.proxyRateGates = make(map[int64]*tokenRefreshRateGate)
+	}
+	if gate := s.proxyRateGates[proxyID]; gate != nil {
+		return gate
+	}
+	var gate *tokenRefreshRateGate
+	if s.proxyRateIntervalOverride > 0 {
+		gate = newTokenRefreshRateGateWithInterval(s.proxyRateIntervalOverride)
+	} else {
+		gate = newTokenRefreshRateGate(defaultAntigravityPerProxyQPS)
+	}
+	s.proxyRateGates[proxyID] = gate
 	return gate
 }
 
@@ -865,6 +1236,28 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 				acquireRate = gate.acquire
 			}
 		}
+		if account != nil && account.Platform == PlatformAntigravity && account.ProxyID != nil && *account.ProxyID > 0 {
+			proxyGate := s.proxyRateGate(*account.ProxyID)
+			baseAcquireRate := acquireRate
+			acquireRate = func(rateCtx context.Context) (func(), error) {
+				releaseProxy, proxyErr := proxyGate.acquire(rateCtx)
+				if proxyErr != nil {
+					return nil, proxyErr
+				}
+				if baseAcquireRate == nil {
+					return releaseProxy, nil
+				}
+				releaseProvider, providerErr := baseAcquireRate(rateCtx)
+				if providerErr != nil {
+					releaseProxy()
+					return nil, providerErr
+				}
+				return func() {
+					releaseProvider()
+					releaseProxy()
+				}, nil
+			}
+		}
 		attemptCtx, cancelAttempt := context.WithTimeout(ctx, s.attemptTimeout())
 		var newCredentials map[string]any
 		var err error
@@ -953,6 +1346,7 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		if err == nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				if credentialsPersisted {
+					s.resetInvalidGrantCount(context.Background(), account.ID)
 					s.postRefreshStateSyncWithCleanup(ctx, account)
 				}
 				return ctxErr
@@ -962,9 +1356,11 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 				// the internal attempt budget elapsed while bounded detached cleanup
 				// completed; do not convert that success into retry/cooldown/breaker
 				// evidence. Publish cache state with a fresh cleanup context and stop.
+				s.resetInvalidGrantCount(context.Background(), account.ID)
 				s.postRefreshStateSyncWithCleanup(ctx, account)
 				return nil
 			}
+			s.resetInvalidGrantCount(ctx, account.ID)
 			s.postRefreshActions(ctx, account)
 			return nil
 		}
@@ -999,9 +1395,12 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 			return &providerConfigurationRefreshError{err: err}
 		}
 
-		// 不可重试错误（invalid_grant/invalid_client 等）直接标记 error 状态并返回
+		// 不可重试错误（invalid_grant/invalid_client 等）处理
 		if isNonRetryableRefreshError(err) {
 			errorMsg := "Token refresh failed (non-retryable): " + logredact.RedactText(err.Error())
+			if account.Platform == PlatformAntigravity && isInvalidGrantError(err) {
+				return s.handleAntigravityInvalidGrant(ctx, account, err, errorMsg)
+			}
 			isGrokOAuth := account.IsGrokOAuth()
 			if !isGrokOAuth {
 				s.notifyAccountSchedulingBlocked(account, time.Time{}, "token_refresh_non_retryable")
@@ -1175,7 +1574,11 @@ func (s *TokenRefreshService) retryBackoff(accountID int64, attempt int) time.Du
 
 // postRefreshActions 刷新成功后的后续动作（清除错误状态、缓存失效、调度器同步等）
 func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *Account) {
-	s.clearAntigravityForceTokenRefresh(ctx, account, "success")
+	if account != nil && account.Platform == PlatformAntigravity && account.Type == AccountTypeOAuth {
+		s.persistAntigravityRefreshSuccessExtra(ctx, account)
+	} else {
+		s.clearAntigravityForceTokenRefresh(ctx, account, "success")
+	}
 
 	// Antigravity 账户：如果之前是因为缺少 project_id 而标记为 error，现在成功获取到了，清除错误状态
 	if account.Platform == PlatformAntigravity &&
@@ -1255,6 +1658,145 @@ func (s *TokenRefreshService) postRefreshStateSync(ctx context.Context, account 
 		} else {
 			slog.Debug("token_refresh.scheduler_cache_synced", "account_id", account.ID)
 		}
+	}
+}
+
+func (s *TokenRefreshService) handleAntigravityInvalidGrant(ctx context.Context, account *Account, refreshErr error, errorMsg string) error {
+	count := s.incrementInvalidGrantCount(ctx, account.ID)
+	if count < antigravityInvalidGrantThreshold {
+		// 1st invalid_grant: do NOT immediately mark permanent error; transition
+		// to Suspect (if FSM configured) and apply a 2m recheck cooldown.
+		if s.fsmService != nil {
+			if _, fsmErr := s.fsmService.OnUpstreamOutcome(ctx, account.ID, UpstreamOutcome{
+				Kind:             OutcomeInvalidGrant,
+				ConsecutiveCount: int(count),
+				Reason:           "invalid_grant_first",
+				ErrorMessage:     errorMsg,
+			}); fsmErr != nil {
+				slog.Warn("token_refresh.fsm_invalid_grant_first_failed",
+					"account_id", account.ID,
+					"count", count,
+					"error", fsmErr,
+				)
+			}
+		}
+		now := time.Now()
+		until := now.Add(antigravityInvalidGrantRecheckCooldown)
+		recheckReason := "invalid_grant_first: " + logredact.RedactText(refreshErr.Error())
+		s.notifyAccountSchedulingBlocked(account, until, "invalid_grant_first")
+		if setErr := s.accountRepo.SetTempUnschedulable(ctx, account.ID, until, recheckReason); setErr != nil {
+			slog.Warn("token_refresh.invalid_grant_temp_unsched_failed",
+				"account_id", account.ID,
+				"count", count,
+				"error", setErr,
+			)
+		} else if s.tempUnschedCache != nil {
+			state := &TempUnschedState{
+				UntilUnix:       until.Unix(),
+				TriggeredAtUnix: now.Unix(),
+				ErrorMessage:    recheckReason,
+			}
+			if cacheErr := s.tempUnschedCache.SetTempUnsched(ctx, account.ID, state); cacheErr != nil {
+				slog.Warn("token_refresh.invalid_grant_temp_unsched_cache_failed",
+					"account_id", account.ID,
+					"error", cacheErr,
+				)
+			}
+		}
+		slog.Warn("token_refresh.antigravity_invalid_grant_first_recheck",
+			"account_id", account.ID,
+			"count", count,
+			"recheck_until", until.Format(time.RFC3339),
+		)
+		return refreshErr
+	}
+
+	// Consecutive >= 2 invalid_grant: escalate to Dead + status=error.
+	s.notifyAccountSchedulingBlocked(account, time.Time{}, "invalid_grant_consecutive")
+	s.clearAntigravityForceTokenRefresh(ctx, account, "non_retryable")
+
+	persistentlyBlocked := false
+	var setErr error
+	if s.fsmService != nil {
+		if _, fsmErr := s.fsmService.OnUpstreamOutcome(ctx, account.ID, UpstreamOutcome{
+			Kind:             OutcomeInvalidGrant,
+			ConsecutiveCount: int(count),
+			Reason:           "invalid_grant_consecutive",
+			ErrorMessage:     errorMsg,
+		}); fsmErr != nil {
+			slog.Warn("token_refresh.fsm_invalid_grant_consecutive_failed",
+				"account_id", account.ID,
+				"count", count,
+				"error", fsmErr,
+			)
+			setErr = s.accountRepo.SetError(ctx, account.ID, errorMsg)
+			persistentlyBlocked = setErr == nil
+		} else {
+			persistentlyBlocked = true
+		}
+	} else {
+		setErr = s.accountRepo.SetError(ctx, account.ID, errorMsg)
+		persistentlyBlocked = setErr == nil
+	}
+	if setErr != nil {
+		slog.Error("token_refresh.set_error_status_failed",
+			"account_id", account.ID,
+			"error", setErr,
+		)
+	}
+
+	cacheInvalidationFailed := false
+	if account.Type == AccountTypeOAuth {
+		if s.cacheInvalidator == nil {
+			cacheInvalidationFailed = true
+		} else if invalidateErr := s.cacheInvalidator.InvalidateToken(ctx, account); invalidateErr != nil {
+			cacheInvalidationFailed = true
+			slog.Warn("token_refresh.invalidate_failed_token_cache_failed",
+				"account_id", account.ID,
+				"error", logredact.RedactText(invalidateErr.Error()),
+			)
+		}
+	}
+	return &accountPermanentRefreshError{
+		err:                     refreshErr,
+		persistentlyBlocked:     persistentlyBlocked,
+		cacheInvalidationFailed: cacheInvalidationFailed,
+	}
+}
+
+func (s *TokenRefreshService) persistAntigravityRefreshSuccessExtra(ctx context.Context, account *Account) {
+	if s == nil || account == nil {
+		return
+	}
+	jitterSec := s.nextRefreshJitterSec()
+	updates := map[string]any{
+		AntigravityRefreshJitterExtraKey: jitterSec,
+	}
+	clearedForce := accountNeedsAntigravityForceTokenRefresh(account)
+	if clearedForce {
+		for k, v := range clearAntigravityForceTokenRefreshExtra() {
+			updates[k] = v
+		}
+	}
+	if err := s.accountRepo.UpdateExtra(ctx, account.ID, updates); err != nil {
+		slog.Warn("token_refresh.update_antigravity_refresh_extra_failed",
+			"account_id", account.ID,
+			"cleared_force", clearedForce,
+			"error", err,
+		)
+		return
+	}
+	if account.Extra == nil {
+		account.Extra = make(map[string]any, len(updates))
+	}
+	for k, v := range updates {
+		account.Extra[k] = v
+	}
+	if clearedForce {
+		slog.Info("token_refresh.cleared_antigravity_force_refresh",
+			"account_id", account.ID,
+			"outcome", "success",
+		)
 	}
 }
 

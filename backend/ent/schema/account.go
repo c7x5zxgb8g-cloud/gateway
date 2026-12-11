@@ -231,6 +231,11 @@ func (Account) Fields() []ent.Field {
 			Nillable().
 			SchemaType(map[string]string{dialect.Postgres: "text"}).
 			Comment("Reason this account was quarantined."),
+		field.Time("oauth_expires_at").
+			Optional().
+			Nillable().
+			SchemaType(map[string]string{dialect.Postgres: "timestamptz"}).
+			Comment("OAuth access_token expiry synced from credentials.expires_at for indexed refresh pagination."),
 	}
 }
 

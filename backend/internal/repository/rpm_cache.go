@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -35,10 +36,22 @@ const (
 	rpmKeyTTL = 120 * time.Second
 )
 
+// incrementRPMWithTTLScript 单 key 原子递增并刷新 TTL（严格单 KEYS[1]，兼容 Redis Cluster）。
+var incrementRPMWithTTLScript = redis.NewScript(`
+	local count = redis.call('INCR', KEYS[1])
+	redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+	return count
+`)
+
 // RPMCacheImpl RPM 计数器缓存 Redis 实现
 type RPMCacheImpl struct {
 	rdb *redis.Client
 }
+
+var (
+	_ service.RPMCache       = (*RPMCacheImpl)(nil)
+	_ service.BucketRPMCache = (*RPMCacheImpl)(nil)
+)
 
 // NewRPMCache 创建 RPM 计数器缓存
 func NewRPMCache(rdb *redis.Client) service.RPMCache {
@@ -46,25 +59,29 @@ func NewRPMCache(rdb *redis.Client) service.RPMCache {
 }
 
 // currentMinuteKey 获取当前分钟的完整 Redis key
-// 使用 rdb.Time() 获取 Redis 服务端时间，避免多实例时钟偏差
+// 使用 30s 校准的本地 Redis 时钟偏移，热路径零 TIME 往返，同时避免多实例时钟偏差。
 func (c *RPMCacheImpl) currentMinuteKey(ctx context.Context, accountID int64) (string, error) {
-	serverTime, err := c.rdb.Time(ctx).Result()
+	serverTime, err := redisNow(ctx, c.rdb)
 	if err != nil {
-		return "", fmt.Errorf("redis TIME: %w", err)
+		return "", err
 	}
 	minuteTS := serverTime.Unix() / 60
 	return fmt.Sprintf("%s%d:%d", rpmKeyPrefix, accountID, minuteTS), nil
 }
 
 // currentMinuteSuffix 获取当前分钟时间戳后缀（供批量操作使用）
-// 使用 rdb.Time() 获取 Redis 服务端时间
+// 使用 30s 校准的本地 Redis 时钟偏移，热路径零 TIME 往返。
 func (c *RPMCacheImpl) currentMinuteSuffix(ctx context.Context) (string, error) {
-	serverTime, err := c.rdb.Time(ctx).Result()
+	serverTime, err := redisNow(ctx, c.rdb)
 	if err != nil {
-		return "", fmt.Errorf("redis TIME: %w", err)
+		return "", err
 	}
 	minuteTS := serverTime.Unix() / 60
 	return strconv.FormatInt(minuteTS, 10), nil
+}
+
+func bucketRPMKey(accountID int64, bucket string, minuteSuffix string) string {
+	return fmt.Sprintf("%s%d:%s:%s", rpmKeyPrefix, accountID, bucket, minuteSuffix)
 }
 
 // IncrementRPM 原子递增并返回当前分钟的计数
@@ -130,6 +147,71 @@ func (c *RPMCacheImpl) GetRPMBatch(ctx context.Context, accountIDs []int64) (map
 	}
 
 	result := make(map[int64]int, len(accountIDs))
+	for id, cmd := range cmds {
+		if val, err := cmd.Int(); err == nil {
+			result[id] = val
+		} else {
+			result[id] = 0
+		}
+	}
+	return result, nil
+}
+
+// IncrementBucketRPM 原子递增并返回指定账号在指定模型桶下的当前分钟 RPM 计数。
+// Key 格式: rpm:{accountID}:{bucket}:{minuteTS}，TTL 120s，单 key Lua 保证 Redis Cluster 安全。
+func (c *RPMCacheImpl) IncrementBucketRPM(ctx context.Context, accountID int64, bucket string) (int64, error) {
+	bucket = strings.TrimSpace(bucket)
+	if c == nil || c.rdb == nil || accountID <= 0 || bucket == "" {
+		return 0, nil
+	}
+
+	minuteSuffix, err := c.currentMinuteSuffix(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("bucket rpm increment: %w", err)
+	}
+
+	key := bucketRPMKey(accountID, bucket, minuteSuffix)
+	count, err := incrementRPMWithTTLScript.Run(ctx, c.rdb, []string{key}, int(rpmKeyTTL.Seconds())).Int64()
+	if err != nil {
+		return 0, fmt.Errorf("bucket rpm increment: %w", err)
+	}
+	return count, nil
+}
+
+// GetBucketRPMBatch 批量获取多个账号在指定模型桶下的当前分钟 RPM 计数。
+// 使用 Redis Pipeline 单 key GET，严格零 MGET，完全兼容 Redis Cluster。
+func (c *RPMCacheImpl) GetBucketRPMBatch(ctx context.Context, accountIDs []int64, bucket string) (map[int64]int, error) {
+	bucket = strings.TrimSpace(bucket)
+	if c == nil || c.rdb == nil || len(accountIDs) == 0 || bucket == "" {
+		return map[int64]int{}, nil
+	}
+
+	minuteSuffix, err := c.currentMinuteSuffix(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("bucket rpm batch get: %w", err)
+	}
+
+	pipe := c.rdb.Pipeline()
+	cmds := make(map[int64]*redis.StringCmd, len(accountIDs))
+	for _, id := range accountIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := cmds[id]; dup {
+			continue
+		}
+		key := bucketRPMKey(id, bucket, minuteSuffix)
+		cmds[id] = pipe.Get(ctx, key)
+	}
+	if len(cmds) == 0 {
+		return map[int64]int{}, nil
+	}
+
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+		return nil, fmt.Errorf("bucket rpm batch get: %w", err)
+	}
+
+	result := make(map[int64]int, len(cmds))
 	for id, cmd := range cmds {
 		if val, err := cmd.Int(); err == nil {
 			result[id] = val

@@ -225,6 +225,11 @@ func QuarantineReason(v string) predicate.Account {
 	return predicate.Account(sql.FieldEQ(FieldQuarantineReason, v))
 }
 
+// OauthExpiresAt applies equality check predicate on the "oauth_expires_at" field. It's identical to OauthExpiresAtEQ.
+func OauthExpiresAt(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldOauthExpiresAt, v))
+}
+
 // CreatedAtEQ applies the EQ predicate on the "created_at" field.
 func CreatedAtEQ(v time.Time) predicate.Account {
 	return predicate.Account(sql.FieldEQ(FieldCreatedAt, v))
@@ -1943,6 +1948,56 @@ func QuarantineReasonEqualFold(v string) predicate.Account {
 // QuarantineReasonContainsFold applies the ContainsFold predicate on the "quarantine_reason" field.
 func QuarantineReasonContainsFold(v string) predicate.Account {
 	return predicate.Account(sql.FieldContainsFold(FieldQuarantineReason, v))
+}
+
+// OauthExpiresAtEQ applies the EQ predicate on the "oauth_expires_at" field.
+func OauthExpiresAtEQ(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldOauthExpiresAt, v))
+}
+
+// OauthExpiresAtNEQ applies the NEQ predicate on the "oauth_expires_at" field.
+func OauthExpiresAtNEQ(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldNEQ(FieldOauthExpiresAt, v))
+}
+
+// OauthExpiresAtIn applies the In predicate on the "oauth_expires_at" field.
+func OauthExpiresAtIn(vs ...time.Time) predicate.Account {
+	return predicate.Account(sql.FieldIn(FieldOauthExpiresAt, vs...))
+}
+
+// OauthExpiresAtNotIn applies the NotIn predicate on the "oauth_expires_at" field.
+func OauthExpiresAtNotIn(vs ...time.Time) predicate.Account {
+	return predicate.Account(sql.FieldNotIn(FieldOauthExpiresAt, vs...))
+}
+
+// OauthExpiresAtGT applies the GT predicate on the "oauth_expires_at" field.
+func OauthExpiresAtGT(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldGT(FieldOauthExpiresAt, v))
+}
+
+// OauthExpiresAtGTE applies the GTE predicate on the "oauth_expires_at" field.
+func OauthExpiresAtGTE(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldGTE(FieldOauthExpiresAt, v))
+}
+
+// OauthExpiresAtLT applies the LT predicate on the "oauth_expires_at" field.
+func OauthExpiresAtLT(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldLT(FieldOauthExpiresAt, v))
+}
+
+// OauthExpiresAtLTE applies the LTE predicate on the "oauth_expires_at" field.
+func OauthExpiresAtLTE(v time.Time) predicate.Account {
+	return predicate.Account(sql.FieldLTE(FieldOauthExpiresAt, v))
+}
+
+// OauthExpiresAtIsNil applies the IsNil predicate on the "oauth_expires_at" field.
+func OauthExpiresAtIsNil() predicate.Account {
+	return predicate.Account(sql.FieldIsNull(FieldOauthExpiresAt))
+}
+
+// OauthExpiresAtNotNil applies the NotNil predicate on the "oauth_expires_at" field.
+func OauthExpiresAtNotNil() predicate.Account {
+	return predicate.Account(sql.FieldNotNull(FieldOauthExpiresAt))
 }
 
 // HasGroups applies the HasEdge predicate on the "groups" edge.

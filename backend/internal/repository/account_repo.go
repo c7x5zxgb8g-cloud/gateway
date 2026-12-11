@@ -30,6 +30,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
+	"github.com/redis/go-redis/v9"
 
 	entsql "entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqljson"
@@ -53,6 +54,21 @@ type accountRepository struct {
 }
 
 var _ service.AccountLifecycleRepository = (*accountRepository)(nil)
+var _ service.OAuthRefreshDueRepository = (*accountRepository)(nil)
+
+func resolveAccountOAuthExpiresAt(account *service.Account) *time.Time {
+	if account == nil {
+		return nil
+	}
+	if extracted := service.ExtractOAuthExpiresAt(account.Credentials); extracted != nil {
+		return extracted
+	}
+	if account.OAuthExpiresAt != nil && !account.OAuthExpiresAt.IsZero() {
+		t := account.OAuthExpiresAt.UTC()
+		return &t
+	}
+	return nil
+}
 
 var schedulerNeutralExtraKeyPrefixes = []string{
 	"codex_primary_",
@@ -217,6 +233,11 @@ func createAccountRecord(ctx context.Context, client *dbent.Client, account *ser
 	if account.QuarantineReason != "" {
 		builder.SetQuarantineReason(account.QuarantineReason)
 	}
+	if account.Type == service.AccountTypeOAuth {
+		if oauthExp := resolveAccountOAuthExpiresAt(account); oauthExp != nil {
+			builder.SetOauthExpiresAt(*oauthExp)
+		}
+	}
 
 	created, err := builder.Save(ctx)
 	if err != nil {
@@ -232,6 +253,7 @@ func createAccountRecord(ctx context.Context, client *dbent.Client, account *ser
 	account.StateChangedAt = created.StateChangedAt
 	account.WarmupUntil = created.WarmupUntil
 	account.QuarantineReason = derefString(created.QuarantineReason)
+	account.OAuthExpiresAt = created.OauthExpiresAt
 	return nil
 }
 
@@ -674,6 +696,15 @@ func (r *accountRepository) updateLockedAccount(
 			builder.SetQuarantineReason(account.QuarantineReason)
 		}
 	}
+	if account.Type == service.AccountTypeOAuth {
+		if oauthExp := resolveAccountOAuthExpiresAt(account); oauthExp != nil {
+			builder.SetOauthExpiresAt(*oauthExp)
+		} else {
+			builder.ClearOauthExpiresAt()
+		}
+	} else {
+		builder.ClearOauthExpiresAt()
+	}
 
 	return builder.Save(ctx)
 }
@@ -946,10 +977,18 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 			client = tx.Client()
 		}
 	}
+	oauthExpiresAt := service.ExtractOAuthExpiresAt(credentials)
+	oauthExpiresAtClause := `oauth_expires_at = CASE WHEN type = 'oauth' THEN NULL ELSE oauth_expires_at END,`
+	execArgs := []any{string(payload), id}
+	if oauthExpiresAt != nil {
+		oauthExpiresAtClause = `oauth_expires_at = CASE WHEN type = 'oauth' THEN $3::timestamptz ELSE oauth_expires_at END,`
+		execArgs = append(execArgs, *oauthExpiresAt)
+	}
 	result, err := client.ExecContext(ctx, `
 		UPDATE accounts
 		SET
 			credentials = $1::jsonb,
+			`+oauthExpiresAtClause+`
 			extra = CASE
 				-- 正确性依赖（非防御）：OpenCode 分支必须先于 Ollama 分支求值。两分支
 				-- 的 WHEN 并不互斥：Ollama 分支的守卫是宽谓词——NOT(ollamaMatch(old)
@@ -1015,7 +1054,7 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 			END,
 			updated_at = NOW()
 		WHERE id = $2 AND deleted_at IS NULL
-	`, string(payload), id)
+	`, execArgs...)
 	if err != nil {
 		return err
 	}
@@ -1476,6 +1515,96 @@ func (r *accountRepository) ListOAuthRefreshCandidatePage(ctx context.Context, o
 	return page, nil
 }
 
+// ListOAuthRefreshCandidatePageDue scans active OAuth accounts for a single
+// platform whose oauth_expires_at is at or before expiresBefore, backed by the
+// partial index idx_accounts_oauth_refresh_due (platform, oauth_expires_at).
+func (r *accountRepository) ListOAuthRefreshCandidatePageDue(
+	ctx context.Context,
+	platform string,
+	expiresBefore time.Time,
+	afterID int64,
+	limit int,
+) (*service.OAuthRefreshCandidatePage, error) {
+	if r.sql == nil {
+		return nil, errors.New("account repository SQL executor not configured")
+	}
+	platform = strings.TrimSpace(platform)
+	if platform == "" {
+		return nil, errors.New("oauth refresh due platform cannot be empty")
+	}
+	if limit <= 0 || limit > 1000 {
+		return nil, errors.New("oauth refresh candidate page limit must be between 1 and 1000")
+	}
+
+	query := `
+		SELECT id
+		FROM accounts
+		WHERE deleted_at IS NULL
+			AND status = 'active'
+			AND type = 'oauth'
+			AND platform = $1
+			AND oauth_expires_at IS NOT NULL
+			AND oauth_expires_at <= $2
+			AND id > $3
+			AND credentials ? 'refresh_token'
+			AND btrim(credentials->>'refresh_token') <> ''
+			AND (
+				temp_unschedulable_until > NOW()
+				AND (
+					temp_unschedulable_reason LIKE 'token refresh retry exhausted:%'
+					OR temp_unschedulable_reason LIKE 'invalid_grant_first:%'
+				)
+			) IS NOT TRUE
+		ORDER BY id ASC
+		LIMIT $4`
+
+	rows, err := r.sql.QueryContext(ctx, query, platform, expiresBefore.UTC(), afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return &service.OAuthRefreshCandidatePage{Accounts: []service.Account{}}, nil
+	}
+
+	accounts, err := r.GetByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	accountsByID := make(map[int64]*service.Account, len(accounts))
+	for _, account := range accounts {
+		if account != nil {
+			accountsByID[account.ID] = account
+		}
+	}
+	out := make([]service.Account, 0, len(accounts))
+	for _, id := range ids {
+		if account := accountsByID[id]; account != nil {
+			out = append(out, *account)
+		}
+	}
+	page := &service.OAuthRefreshCandidatePage{
+		Accounts: out,
+		HasMore:  len(ids) == limit,
+	}
+	if len(ids) > 0 {
+		page.NextAfterID = ids[len(ids)-1]
+	}
+	return page, nil
+}
+
 func (r *accountRepository) ListByPlatform(ctx context.Context, platform string) ([]service.Account, error) {
 	accounts, err := r.client.Account.Query().
 		Where(
@@ -1744,10 +1873,25 @@ func (r *accountRepository) updateOAuthCredentialsIfUnchanged(
 	if err != nil {
 		return false, err
 	}
+	oauthExpiresAt := service.ExtractOAuthExpiresAt(credentials)
+	oauthExpiresAtSQL := ""
+	args := []any{
+		string(credentialsJSON),
+		id,
+		platform,
+		service.AccountTypeOAuth,
+		string(expectedJSON),
+		expectedProxyID,
+		service.SchedulerOutboxEventAccountChanged,
+	}
+	if oauthExpiresAt != nil {
+		oauthExpiresAtSQL = ",\n\t\t\toauth_expires_at = $8::timestamptz"
+		args = append(args, *oauthExpiresAt)
+	}
 	result, err := r.sql.ExecContext(ctx, `
 		WITH updated AS (
 		UPDATE accounts AS a
-		SET credentials = $1::jsonb,
+		SET credentials = $1::jsonb`+oauthExpiresAtSQL+`,
 			updated_at = NOW()
 		WHERE a.id = $2
 			AND a.deleted_at IS NULL
@@ -1760,15 +1904,7 @@ func (r *accountRepository) updateOAuthCredentialsIfUnchanged(
 		)
 		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
 		SELECT $7, updated.id, NULL, NULL FROM updated
-	`,
-		string(credentialsJSON),
-		id,
-		platform,
-		service.AccountTypeOAuth,
-		string(expectedJSON),
-		expectedProxyID,
-		service.SchedulerOutboxEventAccountChanged,
-	)
+	`, args...)
 	if err != nil {
 		return false, err
 	}
@@ -4021,6 +4157,7 @@ func accountEntityToService(m *dbent.Account) *service.Account {
 		StateChangedAt:          m.StateChangedAt,
 		WarmupUntil:             m.WarmupUntil,
 		QuarantineReason:        derefString(m.QuarantineReason),
+		OAuthExpiresAt:          m.OauthExpiresAt,
 	}
 }
 
@@ -4456,4 +4593,66 @@ func (r *accountRepository) ListShadowsByParent(ctx context.Context, parentID in
 		out = append(out, accountEntityToService(m))
 	}
 	return out, nil
+}
+
+// redisForceRefreshCooldownStore implements service.ForceRefreshCooldownStore
+// using a Redis Cluster-safe single-key SET NX EX (`ag:401_cool:{accountID}`).
+type redisForceRefreshCooldownStore struct {
+	rdb *redis.Client
+}
+
+var _ service.ForceRefreshCooldownStore = (*redisForceRefreshCooldownStore)(nil)
+
+// NewForceRefreshCooldownStore creates a Redis-backed 401 forced refresh
+// anti-loop cooldown store, falling back to an in-memory store when rdb is nil.
+func NewForceRefreshCooldownStore(rdb *redis.Client) service.ForceRefreshCooldownStore {
+	if rdb == nil {
+		return service.NewInMemoryForceRefreshCooldownStore()
+	}
+	return &redisForceRefreshCooldownStore{rdb: rdb}
+}
+
+func (s *redisForceRefreshCooldownStore) TryAcquire401Cooldown(ctx context.Context, accountID int64, ttl time.Duration) (bool, error) {
+	if ttl <= 0 {
+		ttl = 30 * time.Second
+	}
+	key := service.Antigravity401CooldownRedisKey(accountID)
+	return s.rdb.SetNX(ctx, key, "1", ttl).Result()
+}
+
+// redisInvalidGrantCounter implements service.InvalidGrantCounter using Redis
+// Cluster-safe single-key INCR + EXPIRE / DEL (`ag:invalid_grant:{accountID}`).
+type redisInvalidGrantCounter struct {
+	rdb *redis.Client
+}
+
+var _ service.InvalidGrantCounter = (*redisInvalidGrantCounter)(nil)
+
+// NewInvalidGrantCounter creates a Redis-backed consecutive invalid_grant
+// counter, falling back to an in-memory counter when rdb is nil.
+func NewInvalidGrantCounter(rdb *redis.Client) service.InvalidGrantCounter {
+	if rdb == nil {
+		return service.NewInMemoryInvalidGrantCounter()
+	}
+	return &redisInvalidGrantCounter{rdb: rdb}
+}
+
+func (c *redisInvalidGrantCounter) Increment(ctx context.Context, accountID int64, ttl time.Duration) (int64, error) {
+	if ttl <= 0 {
+		ttl = 3600 * time.Second
+	}
+	key := service.AntigravityInvalidGrantRedisKey(accountID)
+	count, err := c.rdb.Incr(ctx, key).Result()
+	if err != nil {
+		return 0, err
+	}
+	if expErr := c.rdb.Expire(ctx, key, ttl).Err(); expErr != nil {
+		return count, expErr
+	}
+	return count, nil
+}
+
+func (c *redisInvalidGrantCounter) Reset(ctx context.Context, accountID int64) error {
+	key := service.AntigravityInvalidGrantRedisKey(accountID)
+	return c.rdb.Del(ctx, key).Err()
 }

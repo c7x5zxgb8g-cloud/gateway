@@ -178,8 +178,9 @@ type AntigravityGatewayService struct {
 	schedulerSnapshot    *SchedulerSnapshotService
 	internal500Cache      Internal500CounterCache // INTERNAL 500 渐进惩罚计数器
 	modelCooldownCache    ModelCooldownCache      // 独立模型/家族桶冷却缓存（不写 sched:meta:*）
-	thoughtSignatureCache ThoughtSignatureCache   // 分布式 ThoughtSignature 缓存（按 groupID+accountID 隔离）
-	accountFSMService     *AccountFSMService      // 账号 6 态生命周期状态机（被动观测信号）
+	thoughtSignatureCache ThoughtSignatureCache        // 分布式 ThoughtSignature 缓存（按 groupID+accountID 隔离）
+	accountFSMService     *AccountFSMService           // 账号 6 态生命周期状态机（被动观测信号）
+	quotaSyncService      *AntigravityQuotaSyncService // 事件驱动配额同步（429 reset 后延迟同步）
 	tlsFPProfileService   *TLSFingerprintProfileService
 	responseHeaderFilter  *responseheaders.CompiledHeaderFilter
 	testConnThrottleMu    sync.Mutex
@@ -209,6 +210,14 @@ func (s *AntigravityGatewayService) SetAccountFSMService(fsm *AccountFSMService)
 		return
 	}
 	s.accountFSMService = fsm
+}
+
+// SetQuotaSyncService 注入事件驱动配额同步服务（nil-safe，供 Wire 注入使用）
+func (s *AntigravityGatewayService) SetQuotaSyncService(syncSvc *AntigravityQuotaSyncService) {
+	if s == nil {
+		return
+	}
+	s.quotaSyncService = syncSvc
 }
 
 // SetTLSFingerprintProfileService 注入 TLS 指纹模板服务（用于 DoWithTLS 账号级指纹解析）
@@ -474,6 +483,9 @@ func (s *AntigravityGatewayService) handleAntigravityModelRateLimitBeforePolicy(
 	}
 	if !s.setAntigravityModelRateLimits(p.ctx, p.accountRepo, p.account, modelName, p.prefix, statusCode, resetAt, false) {
 		return false
+	}
+	if statusCode == http.StatusTooManyRequests && !resetAt.IsZero() {
+		s.scheduleQuotaSyncAfterResetAsync(p.ctx, p.account.ID, resetAt)
 	}
 	s.clearStickySession(p.ctx, p.groupID, p.sessionHash)
 	logger.LegacyPrintf("service.antigravity_gateway", "%s status=%d model_rate_limited_before_error_policy model=%s account=%d reset_in=%v",

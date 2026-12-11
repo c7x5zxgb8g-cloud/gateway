@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 )
@@ -15,11 +16,36 @@ const quotaSummaryBodyLimit = 1 << 20
 
 // QuotaSummaryBucket is one quota window of a group, e.g. "gemini-5h" or "gemini-weekly".
 type QuotaSummaryBucket struct {
-	BucketID          string  `json:"bucketId"`
-	DisplayName       string  `json:"displayName,omitempty"`
-	Window            string  `json:"window"` // "5h" or "weekly"
-	ResetTime         string  `json:"resetTime,omitempty"`
-	RemainingFraction float64 `json:"remainingFraction"`
+	BucketID          string   `json:"bucketId"`
+	DisplayName       string   `json:"displayName,omitempty"`
+	Window            string   `json:"window"` // "5h" or "weekly"
+	ResetTime         string   `json:"resetTime,omitempty"`
+	RemainingFraction *float64 `json:"remainingFraction,omitempty"`
+}
+
+// ResolveProto3RemainingFraction resolves a Proto3 JSON remainingFraction field
+// safely distinguishing true exhaustion from genuinely unknown quota:
+//   - If rf != nil (and not NaN): clamps *rf to [0.0, 1.0] and returns (clamped, true).
+//   - If rf == nil && resetTime != "": Proto3 omits zero-value 0.0, so the presence
+//     of resetTime proves true exhaustion -> returns (0.0, true).
+//   - If rf == nil && resetTime == "": quota is genuinely unknown -> returns (0.0, false).
+func ResolveProto3RemainingFraction(rf *float64, resetTime string) (fraction float64, known bool) {
+	if rf != nil {
+		v := *rf
+		if math.IsNaN(v) {
+			return 0.0, false
+		}
+		if v < 0.0 {
+			v = 0.0
+		} else if v > 1.0 {
+			v = 1.0
+		}
+		return v, true
+	}
+	if strings.TrimSpace(resetTime) != "" {
+		return 0.0, true
+	}
+	return 0.0, false
 }
 
 // QuotaSummaryGroup is a set of models that share their quota windows.

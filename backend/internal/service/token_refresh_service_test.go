@@ -649,8 +649,15 @@ func TestTokenRefreshService_RefreshWithRetry_AntigravityForceRefreshInvalidGran
 
 	err := service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
 	require.Error(t, err)
+	// PR-5 consecutive-2 invalid_grant protection for Antigravity:
+	// 1st invalid_grant enters 2m recheck cooldown instead of immediately setting permanent error.
+	require.Equal(t, 0, repo.setErrorCalls)
+	require.Equal(t, 1, repo.setTempUnschedCalls)
+
+	// 2nd consecutive invalid_grant escalates to permanent error and clears force-refresh flag.
+	err = service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
+	require.Error(t, err)
 	require.Equal(t, 1, repo.setErrorCalls)
-	require.Equal(t, 0, repo.setTempUnschedCalls)
 	require.Equal(t, 1, repo.updateExtraCalls)
 	require.Equal(t, false, repo.lastExtraUpdates[antigravityForceTokenRefreshExtraKey])
 	require.Contains(t, repo.lastErrorMessage, "non-retryable")
@@ -852,8 +859,16 @@ func TestTokenRefreshService_RefreshWithRetry_AntigravityNonRetryableError(t *te
 	err := service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
 	require.Error(t, err)
 	require.Equal(t, 0, repo.updateCalls)
+	// PR-5 consecutive-2 invalid_grant protection for Antigravity:
+	// 1st invalid_grant applies 2m recheck cooldown; 2nd consecutive invalid_grant sets permanent error + invalidates cache.
+	require.Equal(t, 0, repo.setErrorCalls)
+	require.Equal(t, 1, repo.setTempUnschedCalls)
+
+	err = service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
+	require.Error(t, err)
+	require.Equal(t, 0, repo.updateCalls)
 	require.Equal(t, 1, invalidator.calls)
-	require.Equal(t, 1, repo.setErrorCalls) // 不可重试错误应设置错误状态
+	require.Equal(t, 1, repo.setErrorCalls) // 连续第 2 次 invalid_grant 应设置错误状态
 }
 
 // TestTokenRefreshService_RefreshWithRetry_ClearsTempUnschedulable 测试刷新成功后清除临时不可调度（DB + Redis）
@@ -922,6 +937,13 @@ func TestTokenRefreshService_RefreshWithRetry_NonRetryableErrorAllPlatforms(t *t
 
 			err := service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
 			require.Error(t, err)
+			if tt.platform == PlatformAntigravity {
+				// Antigravity requires 2 consecutive invalid_grant failures before marking permanent error.
+				require.Equal(t, 0, repo.setErrorCalls)
+				require.Equal(t, 1, repo.setTempUnschedCalls)
+				err = service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
+				require.Error(t, err)
+			}
 			require.Equal(t, 1, repo.setErrorCalls) // 所有平台不可重试错误都应 SetError
 		})
 	}

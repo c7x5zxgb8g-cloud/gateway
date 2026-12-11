@@ -55,6 +55,19 @@ type AccountLifecycleRepository interface {
 	BulkQuarantineByProxyIDs(ctx context.Context, proxyIDs []int64, reason string) ([]int64, error)
 }
 
+// OAuthRefreshDueRepository provides indexed OAuth pre-refresh candidate pagination
+// backed by idx_accounts_oauth_refresh_due (platform, oauth_expires_at).
+// Intentionally narrower than AccountRepository so existing mocks remain unbroken.
+type OAuthRefreshDueRepository interface {
+	ListOAuthRefreshCandidatePageDue(
+		ctx context.Context,
+		platform string,
+		expiresBefore time.Time,
+		afterID int64,
+		limit int,
+	) (*OAuthRefreshCandidatePage, error)
+}
+
 type Account struct {
 	ID                      int64
 	Name                    string
@@ -102,6 +115,7 @@ type Account struct {
 	StateChangedAt      time.Time
 	WarmupUntil         *time.Time
 	QuarantineReason    string
+	OAuthExpiresAt      *time.Time
 
 	Proxy         *Proxy
 	AccountGroups []AccountGroup
@@ -552,6 +566,118 @@ func (a *Account) GetCredentialAsTime(key string) *time.Time {
 	if ts, err := strconv.ParseInt(s, 10, 64); err == nil {
 		t := time.Unix(ts, 0)
 		return &t
+	}
+	return nil
+}
+
+// ExtractOAuthExpiresAt extracts the OAuth token expiry timestamp from a
+// credentials map's "expires_at" entry. Supports Unix timestamps (int/int64/float64/
+// json.Number/numeric string) as well as RFC3339/RFC3339Nano strings and time.Time.
+func ExtractOAuthExpiresAt(credentials map[string]any) *time.Time {
+	if len(credentials) == 0 {
+		return nil
+	}
+	raw, ok := credentials["expires_at"]
+	if !ok || raw == nil {
+		return nil
+	}
+	return parseOAuthExpiresAtValue(raw)
+}
+
+func parseOAuthExpiresAtValue(raw any) *time.Time {
+	switch v := raw.(type) {
+	case time.Time:
+		if v.IsZero() {
+			return nil
+		}
+		t := v.UTC()
+		return &t
+	case *time.Time:
+		if v == nil || v.IsZero() {
+			return nil
+		}
+		t := v.UTC()
+		return &t
+	case int64:
+		if v <= 0 {
+			return nil
+		}
+		t := time.Unix(v, 0).UTC()
+		return &t
+	case int:
+		if v <= 0 {
+			return nil
+		}
+		t := time.Unix(int64(v), 0).UTC()
+		return &t
+	case int32:
+		if v <= 0 {
+			return nil
+		}
+		t := time.Unix(int64(v), 0).UTC()
+		return &t
+	case uint64:
+		if v == 0 {
+			return nil
+		}
+		t := time.Unix(int64(v), 0).UTC()
+		return &t
+	case uint:
+		if v == 0 {
+			return nil
+		}
+		t := time.Unix(int64(v), 0).UTC()
+		return &t
+	case uint32:
+		if v == 0 {
+			return nil
+		}
+		t := time.Unix(int64(v), 0).UTC()
+		return &t
+	case float64:
+		return parseOAuthUnixFloat(v)
+	case float32:
+		return parseOAuthUnixFloat(float64(v))
+	case json.Number:
+		return parseOAuthExpiresAtString(v.String())
+	case string:
+		return parseOAuthExpiresAtString(v)
+	default:
+		return nil
+	}
+}
+
+func parseOAuthUnixFloat(v float64) *time.Time {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return nil
+	}
+	sec, frac := math.Modf(v)
+	t := time.Unix(int64(sec), int64(math.Round(frac*1e9))).UTC()
+	return &t
+}
+
+func parseOAuthExpiresAtString(raw string) *time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		utc := t.UTC()
+		return &utc
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		utc := t.UTC()
+		return &utc
+	}
+	if ts, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if ts <= 0 {
+			return nil
+		}
+		t := time.Unix(ts, 0).UTC()
+		return &t
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		return parseOAuthUnixFloat(f)
 	}
 	return nil
 }

@@ -74,6 +74,7 @@ var ProviderSet = wire.NewSet(
 	NewAccountRepository,
 	ProvideAccountLifecycleRepository,
 	ProvideASNAccountQuarantineRepo,
+	ProvideOAuthRefreshDueRepository,
 	NewAdminAccountRepository,
 	NewScheduledTestPlanRepository,   // 定时测试计划仓储
 	NewScheduledTestResultRepository, // 定时测试结果仓储
@@ -125,10 +126,16 @@ var ProviderSet = wire.NewSet(
 	NewInternal500CounterCache,
 	NewModelCooldownCache,
 	wire.Bind(new(service.ModelCooldownCache), new(*ModelCooldownCacheRepo)),
+	NewAntigravityQuotaWindowStore,
+	wire.Bind(new(service.QuotaWindowStore), new(*AntigravityQuotaWindowStore)),
+	NewForceRefreshCooldownStore,
+	NewInvalidGrantCounter,
 	NewThoughtSignatureCache,
 	ProvideConcurrencyCache,
+	ProvideAntigravityImageConcurrencyCache,
 	ProvideSessionLimitCache,
 	NewRPMCache,
+	ProvideBucketRPMCache,
 	NewUserRPMCache,
 	NewUserMsgQueueCache,
 	NewDashboardCache,
@@ -290,6 +297,33 @@ func ProvideAccountLifecycleRepository(r service.AccountRepository) service.Acco
 func ProvideASNAccountQuarantineRepo(r service.AccountLifecycleRepository) service.ASNAccountQuarantineRepo {
 	if repo, ok := r.(service.ASNAccountQuarantineRepo); ok {
 		return repo
+	}
+	return nil
+}
+
+// ProvideOAuthRefreshDueRepository exposes indexed OAuth refresh due pagination
+// from the concrete AccountRepository implementation without expanding AccountRepository.
+func ProvideOAuthRefreshDueRepository(r service.AccountRepository) service.OAuthRefreshDueRepository {
+	if repo, ok := r.(service.OAuthRefreshDueRepository); ok {
+		return repo
+	}
+	return nil
+}
+
+// ProvideBucketRPMCache exposes bucket-scoped per-account RPM tracking
+// from the concrete RPMCache implementation without expanding RPMCache.
+func ProvideBucketRPMCache(c service.RPMCache) service.BucketRPMCache {
+	if brc, ok := c.(service.BucketRPMCache); ok {
+		return brc
+	}
+	return nil
+}
+
+// ProvideAntigravityImageConcurrencyCache exposes dedicated Antigravity image
+// concurrency ZSET operations from the concrete ConcurrencyCache implementation.
+func ProvideAntigravityImageConcurrencyCache(c service.ConcurrencyCache) service.AntigravityImageConcurrencyCache {
+	if ic, ok := c.(service.AntigravityImageConcurrencyCache); ok {
+		return ic
 	}
 	return nil
 }

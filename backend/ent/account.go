@@ -93,6 +93,8 @@ type Account struct {
 	WarmupUntil *time.Time `json:"warmup_until,omitempty"`
 	// Reason this account was quarantined.
 	QuarantineReason *string `json:"quarantine_reason,omitempty"`
+	// OAuth access_token expiry synced from credentials.expires_at for indexed refresh pagination.
+	OauthExpiresAt *time.Time `json:"oauth_expires_at,omitempty"`
 	// Edges holds the relations/edges for other nodes in the graph.
 	// The values are being populated by the AccountQuery when eager-loading is set.
 	Edges        AccountEdges `json:"edges"`
@@ -191,7 +193,7 @@ func (*Account) scanValues(columns []string) ([]any, error) {
 			values[i] = new(sql.NullInt64)
 		case account.FieldName, account.FieldNotes, account.FieldPlatform, account.FieldType, account.FieldStatus, account.FieldErrorMessage, account.FieldTempUnschedulableReason, account.FieldSessionWindowStatus, account.FieldQuotaDimension, account.FieldLifecycleState, account.FieldQuarantineReason:
 			values[i] = new(sql.NullString)
-		case account.FieldCreatedAt, account.FieldUpdatedAt, account.FieldDeletedAt, account.FieldLastUsedAt, account.FieldExpiresAt, account.FieldRateLimitedAt, account.FieldRateLimitResetAt, account.FieldOverloadUntil, account.FieldTempUnschedulableUntil, account.FieldSessionWindowStart, account.FieldSessionWindowEnd, account.FieldStateChangedAt, account.FieldWarmupUntil:
+		case account.FieldCreatedAt, account.FieldUpdatedAt, account.FieldDeletedAt, account.FieldLastUsedAt, account.FieldExpiresAt, account.FieldRateLimitedAt, account.FieldRateLimitResetAt, account.FieldOverloadUntil, account.FieldTempUnschedulableUntil, account.FieldSessionWindowStart, account.FieldSessionWindowEnd, account.FieldStateChangedAt, account.FieldWarmupUntil, account.FieldOauthExpiresAt:
 			values[i] = new(sql.NullTime)
 		default:
 			values[i] = new(sql.UnknownType)
@@ -459,6 +461,13 @@ func (_m *Account) assignValues(columns []string, values []any) error {
 				_m.QuarantineReason = new(string)
 				*_m.QuarantineReason = value.String
 			}
+		case account.FieldOauthExpiresAt:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field oauth_expires_at", values[i])
+			} else if value.Valid {
+				_m.OauthExpiresAt = new(time.Time)
+				*_m.OauthExpiresAt = value.Time
+			}
 		default:
 			_m.selectValues.Set(columns[i], values[i])
 		}
@@ -672,6 +681,11 @@ func (_m *Account) String() string {
 	if v := _m.QuarantineReason; v != nil {
 		builder.WriteString("quarantine_reason=")
 		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	if v := _m.OauthExpiresAt; v != nil {
+		builder.WriteString("oauth_expires_at=")
+		builder.WriteString(v.Format(time.ANSIC))
 	}
 	builder.WriteByte(')')
 	return builder.String()

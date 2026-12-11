@@ -674,6 +674,26 @@ func (_u *AccountUpdate) ClearQuarantineReason() *AccountUpdate {
 	return _u
 }
 
+// SetOauthExpiresAt sets the "oauth_expires_at" field.
+func (_u *AccountUpdate) SetOauthExpiresAt(v time.Time) *AccountUpdate {
+	_u.mutation.SetOauthExpiresAt(v)
+	return _u
+}
+
+// SetNillableOauthExpiresAt sets the "oauth_expires_at" field if the given value is not nil.
+func (_u *AccountUpdate) SetNillableOauthExpiresAt(v *time.Time) *AccountUpdate {
+	if v != nil {
+		_u.SetOauthExpiresAt(*v)
+	}
+	return _u
+}
+
+// ClearOauthExpiresAt clears the value of the "oauth_expires_at" field.
+func (_u *AccountUpdate) ClearOauthExpiresAt() *AccountUpdate {
+	_u.mutation.ClearOauthExpiresAt()
+	return _u
+}
+
 // AddGroupIDs adds the "groups" edge to the Group entity by IDs.
 func (_u *AccountUpdate) AddGroupIDs(ids ...int64) *AccountUpdate {
 	_u.mutation.AddGroupIDs(ids...)
@@ -1090,6 +1110,12 @@ func (_u *AccountUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.QuarantineReasonCleared() {
 		_spec.ClearField(account.FieldQuarantineReason, field.TypeString)
+	}
+	if value, ok := _u.mutation.OauthExpiresAt(); ok {
+		_spec.SetField(account.FieldOauthExpiresAt, field.TypeTime, value)
+	}
+	if _u.mutation.OauthExpiresAtCleared() {
+		_spec.ClearField(account.FieldOauthExpiresAt, field.TypeTime)
 	}
 	if _u.mutation.GroupsCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -1959,6 +1985,26 @@ func (_u *AccountUpdateOne) ClearQuarantineReason() *AccountUpdateOne {
 	return _u
 }
 
+// SetOauthExpiresAt sets the "oauth_expires_at" field.
+func (_u *AccountUpdateOne) SetOauthExpiresAt(v time.Time) *AccountUpdateOne {
+	_u.mutation.SetOauthExpiresAt(v)
+	return _u
+}
+
+// SetNillableOauthExpiresAt sets the "oauth_expires_at" field if the given value is not nil.
+func (_u *AccountUpdateOne) SetNillableOauthExpiresAt(v *time.Time) *AccountUpdateOne {
+	if v != nil {
+		_u.SetOauthExpiresAt(*v)
+	}
+	return _u
+}
+
+// ClearOauthExpiresAt clears the value of the "oauth_expires_at" field.
+func (_u *AccountUpdateOne) ClearOauthExpiresAt() *AccountUpdateOne {
+	_u.mutation.ClearOauthExpiresAt()
+	return _u
+}
+
 // AddGroupIDs adds the "groups" edge to the Group entity by IDs.
 func (_u *AccountUpdateOne) AddGroupIDs(ids ...int64) *AccountUpdateOne {
 	_u.mutation.AddGroupIDs(ids...)
@@ -2405,6 +2451,12 @@ func (_u *AccountUpdateOne) sqlSave(ctx context.Context) (_node *Account, err er
 	}
 	if _u.mutation.QuarantineReasonCleared() {
 		_spec.ClearField(account.FieldQuarantineReason, field.TypeString)
+	}
+	if value, ok := _u.mutation.OauthExpiresAt(); ok {
+		_spec.SetField(account.FieldOauthExpiresAt, field.TypeTime, value)
+	}
+	if _u.mutation.OauthExpiresAtCleared() {
+		_spec.ClearField(account.FieldOauthExpiresAt, field.TypeTime)
 	}
 	if _u.mutation.GroupsCleared() {
 		edge := &sqlgraph.EdgeSpec{

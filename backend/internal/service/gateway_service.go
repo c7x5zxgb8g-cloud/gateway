@@ -898,9 +898,13 @@ type GatewayService struct {
 	deferredService       *DeferredService
 	concurrencyService    *ConcurrencyService
 	claudeTokenProvider   *ClaudeTokenProvider
-	sessionLimitCache     SessionLimitCache  // 会话数量限制缓存（仅 Anthropic OAuth/SetupToken）
-	rpmCache              RPMCache           // RPM 计数缓存（仅 Anthropic OAuth/SetupToken）
-	modelCooldownCache    ModelCooldownCache // 独立模型/家族桶冷却缓存（Antigravity 调度过滤）
+	sessionLimitCache           SessionLimitCache                // 会话数量限制缓存（仅 Anthropic OAuth/SetupToken）
+	rpmCache                    RPMCache                         // RPM 计数缓存（Anthropic / Antigravity 回退）
+	bucketRPMCache              BucketRPMCache                   // 分桶 RPM 缓存（Antigravity 模型家族桶）
+	modelCooldownCache          ModelCooldownCache               // 独立模型/家族桶冷却缓存（Antigravity 调度过滤）
+	quotaWindowStore            QuotaWindowStore                 // Antigravity 配额窗口存储（EDF + 已知耗尽过滤）
+	antigravityImageConcurrency AntigravityImageConcurrencyCache // Antigravity 生图专用并发槽（limit 1）
+	topCandidateOffset          atomic.Uint64                    // Top-64 边界优先级桶轮转偏移
 	userGroupRateResolver *userGroupRateResolver
 	userGroupRateCache    *gocache.Cache
 	userGroupRateSF       singleflight.Group
@@ -1014,6 +1018,30 @@ func (s *GatewayService) SetModelCooldownCache(cache ModelCooldownCache) {
 		return
 	}
 	s.modelCooldownCache = cache
+}
+
+// SetQuotaWindowStore 注入 Antigravity 配额窗口存储（nil-safe，供 Wire 注入使用）
+func (s *GatewayService) SetQuotaWindowStore(store QuotaWindowStore) {
+	if s == nil {
+		return
+	}
+	s.quotaWindowStore = store
+}
+
+// SetBucketRPMCache 注入分桶 RPM 缓存（nil-safe，供 Wire 注入使用）
+func (s *GatewayService) SetBucketRPMCache(cache BucketRPMCache) {
+	if s == nil {
+		return
+	}
+	s.bucketRPMCache = cache
+}
+
+// SetAntigravityImageConcurrencyCache 注入 Antigravity 生图专用并发槽缓存（nil-safe，供 Wire 注入使用）
+func (s *GatewayService) SetAntigravityImageConcurrencyCache(cache AntigravityImageConcurrencyCache) {
+	if s == nil {
+		return
+	}
+	s.antigravityImageConcurrency = cache
 }
 
 // GenerateSessionHash 从预解析请求计算粘性会话 hash

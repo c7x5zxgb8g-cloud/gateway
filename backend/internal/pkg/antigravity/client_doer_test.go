@@ -169,7 +169,7 @@ func TestNewClientWithDoer_RoutesQuotaAndAPIRequestsThroughDoer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchAvailableModels failed: %v", err)
 	}
-	if m, ok := modelsResp.Models["gemini-2.5-pro"]; !ok || m.QuotaInfo == nil || m.QuotaInfo.RemainingFraction != 0.75 {
+	if m, ok := modelsResp.Models["gemini-2.5-pro"]; !ok || m.QuotaInfo == nil || m.QuotaInfo.RemainingFraction == nil || *m.QuotaInfo.RemainingFraction != 0.75 {
 		t.Fatalf("unexpected FetchAvailableModels response: %+v", modelsResp)
 	}
 
