@@ -199,7 +199,7 @@ func TestHandleSmartRetry_503_LongDelay_NoSingleAccountRetry_StillSwitches(t *te
 	require.Len(t, repo.modelRateLimitCalls, 2,
 		"multi-account mode SHOULD set model rate limit")
 	require.Equal(t, "gemini-3-pro-high", repo.modelRateLimitCalls[0].modelKey)
-	require.Equal(t, antigravityGeminiModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+	require.Equal(t, AntigravityBucketGeminiPro, repo.modelRateLimitCalls[1].modelKey)
 }
 
 // TestHandleSmartRetry_429_LongDelay_SingleAccountRetry_StillSwitches
@@ -252,8 +252,10 @@ func TestHandleSmartRetry_429_LongDelay_SingleAccountRetry_StillSwitches(t *test
 	require.Equal(t, smartRetryActionBreakWithResp, result.action)
 	// 429 即使有单账号标记，也应走切换账号
 	require.NotNil(t, result.switchError, "429 should still return switchError even with SingleAccountRetry")
-	require.Len(t, repo.modelRateLimitCalls, 1,
+	require.Len(t, repo.modelRateLimitCalls, 2,
 		"429 should still set model rate limit even with SingleAccountRetry")
+	require.Equal(t, "claude-sonnet-4-5", repo.modelRateLimitCalls[0].modelKey)
+	require.Equal(t, AntigravityBucketClaude, repo.modelRateLimitCalls[1].modelKey)
 }
 
 // ---------------------------------------------------------------------------
@@ -417,7 +419,7 @@ func TestHandleSmartRetry_503_ShortDelay_NoSingleAccountRetry_SetsRateLimit(t *t
 	require.Len(t, repo.modelRateLimitCalls, 2,
 		"multi-account mode should set model rate limit")
 	require.Equal(t, "gemini-3-flash", repo.modelRateLimitCalls[0].modelKey)
-	require.Equal(t, antigravityGeminiModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+	require.Equal(t, AntigravityBucketGeminiFlash, repo.modelRateLimitCalls[1].modelKey)
 }
 
 // ---------------------------------------------------------------------------

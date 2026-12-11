@@ -255,6 +255,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	}
 	ctx = s.withWindowCostPrefetch(ctx, accounts)
 	ctx = s.withRPMPrefetch(ctx, accounts)
+	ctx = s.withAntigravityModelCooldownPrefetch(ctx, accounts, requestedModel)
 
 	// 提前构建 accountByID（供 Layer 1 和 Layer 1.5 使用）
 	accountByID := make(map[int64]*Account, len(accounts))
@@ -1328,7 +1329,150 @@ func (s *GatewayService) isAccountSchedulableForModelSelection(ctx context.Conte
 	if account == nil {
 		return false
 	}
-	return account.IsSchedulableForModelWithContext(ctx, requestedModel)
+	if !account.IsSchedulableForModelWithContext(ctx, requestedModel) {
+		return false
+	}
+	if s.isAntigravityAccountCooledDownInCache(ctx, account, requestedModel) {
+		return false
+	}
+	return true
+}
+
+type antigravityModelCooldownPrefetchContextKeyType struct{}
+
+var antigravityModelCooldownPrefetchContextKey = antigravityModelCooldownPrefetchContextKeyType{}
+
+type antigravityModelCooldownPrefetch struct {
+	modelCooldowns   map[int64]*ModelCooldownEntry
+	creditsCooldowns map[int64]*ModelCooldownEntry
+}
+
+// withAntigravityModelCooldownPrefetch batch-fetches Redis-backed model/family-bucket cooldowns
+// for all Antigravity candidate accounts using Redis Cluster-safe pipelined GETs (never MGET),
+// allowing cooled accounts to be skipped without rebuilding sched:meta:rev.
+func (s *GatewayService) withAntigravityModelCooldownPrefetch(ctx context.Context, accounts []Account, requestedModel string) context.Context {
+	if s == nil || s.modelCooldownCache == nil || len(accounts) == 0 || strings.TrimSpace(requestedModel) == "" {
+		return ctx
+	}
+
+	idsByMappedModel := make(map[string][]int64)
+	overagesAccounts := make(map[int64]*Account)
+	for i := range accounts {
+		acc := &accounts[i]
+		if acc.Platform != PlatformAntigravity || acc.ID <= 0 {
+			continue
+		}
+		mappedModel := resolveFinalAntigravityModelKey(ctx, acc, requestedModel)
+		if strings.TrimSpace(mappedModel) == "" {
+			mappedModel = resolveAntigravityModelKey(requestedModel)
+		}
+		if strings.TrimSpace(mappedModel) == "" {
+			continue
+		}
+		idsByMappedModel[mappedModel] = append(idsByMappedModel[mappedModel], acc.ID)
+		if acc.IsOveragesEnabled() {
+			overagesAccounts[acc.ID] = acc
+		}
+	}
+	if len(idsByMappedModel) == 0 {
+		return ctx
+	}
+
+	now := time.Now()
+	prefetch := &antigravityModelCooldownPrefetch{
+		modelCooldowns: make(map[int64]*ModelCooldownEntry),
+	}
+	var cooledSoftOveragesIDs []int64
+
+	for mappedModel, candidateIDs := range idsByMappedModel {
+		buckets := AntigravityModelCooldownBuckets(mappedModel)
+		if len(buckets) == 0 {
+			continue
+		}
+		entries, err := s.modelCooldownCache.GetCooldownsBatch(ctx, candidateIDs, buckets)
+		if err != nil {
+			continue // fail-open on transient Redis errors
+		}
+		for accountID, entry := range entries {
+			if entry == nil || !now.Before(entry.Until) {
+				continue
+			}
+			if existing := prefetch.modelCooldowns[accountID]; existing == nil || entry.Until.After(existing.Until) || (entry.Hard && !existing.Hard) {
+				prefetch.modelCooldowns[accountID] = entry
+			}
+		}
+	}
+
+	for accountID, entry := range prefetch.modelCooldowns {
+		if entry != nil && !entry.Hard {
+			if acc, ok := overagesAccounts[accountID]; ok && !acc.isCreditsExhausted() {
+				cooledSoftOveragesIDs = append(cooledSoftOveragesIDs, accountID)
+			}
+		}
+	}
+	if len(cooledSoftOveragesIDs) > 0 {
+		if creditEntries, err := s.modelCooldownCache.GetCooldownsBatch(ctx, cooledSoftOveragesIDs, []string{AICreditsCooldownBucket}); err == nil && len(creditEntries) > 0 {
+			prefetch.creditsCooldowns = creditEntries
+		}
+	}
+
+	return context.WithValue(ctx, antigravityModelCooldownPrefetchContextKey, prefetch)
+}
+
+func (s *GatewayService) isAntigravityAccountCooledDownInCache(ctx context.Context, account *Account, requestedModel string) bool {
+	if s == nil || s.modelCooldownCache == nil || account == nil || account.ID <= 0 || account.Platform != PlatformAntigravity {
+		return false
+	}
+	if strings.TrimSpace(requestedModel) == "" {
+		return false
+	}
+
+	now := time.Now()
+	if ctx != nil {
+		if prefetch, ok := ctx.Value(antigravityModelCooldownPrefetchContextKey).(*antigravityModelCooldownPrefetch); ok && prefetch != nil {
+			entry := prefetch.modelCooldowns[account.ID]
+			if entry == nil || !now.Before(entry.Until) {
+				return false
+			}
+			if entry.Hard {
+				return true
+			}
+			if account.IsOveragesEnabled() && !account.isCreditsExhausted() {
+				creditEntry := prefetch.creditsCooldowns[account.ID]
+				if creditEntry == nil || !now.Before(creditEntry.Until) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+
+	mappedModel := resolveFinalAntigravityModelKey(ctx, account, requestedModel)
+	if strings.TrimSpace(mappedModel) == "" {
+		mappedModel = resolveAntigravityModelKey(requestedModel)
+	}
+	buckets := AntigravityModelCooldownBuckets(mappedModel)
+	if len(buckets) == 0 {
+		return false
+	}
+	entries, err := s.modelCooldownCache.GetCooldownsBatch(ctx, []int64{account.ID}, buckets)
+	if err != nil {
+		return false // fail-open
+	}
+	entry := entries[account.ID]
+	if entry == nil || !now.Before(entry.Until) {
+		return false
+	}
+	if entry.Hard {
+		return true
+	}
+	if account.IsOveragesEnabled() && !account.isCreditsExhausted() {
+		creditEntry, err := s.modelCooldownCache.GetCooldown(ctx, account.ID, AICreditsCooldownBucket)
+		if err == nil && (creditEntry == nil || !now.Before(creditEntry.Until)) {
+			return false
+		}
+	}
+	return true
 }
 
 // isAccountInGroup checks if the account belongs to the specified group.
@@ -2109,6 +2253,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 		// 提前预取窗口费用+RPM 计数，确保 routing 段内的调度检查调用能命中缓存
 		ctx = s.withWindowCostPrefetch(ctx, accounts)
 		ctx = s.withRPMPrefetch(ctx, accounts)
+		ctx = s.withAntigravityModelCooldownPrefetch(ctx, accounts, requestedModel)
 
 		routingSet := make(map[int64]struct{}, len(routingAccountIDs))
 		for _, id := range routingAccountIDs {
@@ -2229,6 +2374,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 	// 批量预取窗口费用+RPM 计数，避免逐个账号查询（N+1）
 	ctx = s.withWindowCostPrefetch(ctx, accounts)
 	ctx = s.withRPMPrefetch(ctx, accounts)
+	ctx = s.withAntigravityModelCooldownPrefetch(ctx, accounts, requestedModel)
 
 	// 3. 按优先级+最久未用选择（考虑模型支持）
 	// needsUpstreamCheck 仅在主选择循环中使用；粘性会话命中时跳过此检查，
@@ -2371,6 +2517,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 		// 提前预取窗口费用+RPM 计数，确保 routing 段内的调度检查调用能命中缓存
 		ctx = s.withWindowCostPrefetch(ctx, accounts)
 		ctx = s.withRPMPrefetch(ctx, accounts)
+		ctx = s.withAntigravityModelCooldownPrefetch(ctx, accounts, requestedModel)
 
 		routingSet := make(map[int64]struct{}, len(routingAccountIDs))
 		for _, id := range routingAccountIDs {
@@ -2493,6 +2640,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 	// 批量预取窗口费用+RPM 计数，避免逐个账号查询（N+1）
 	ctx = s.withWindowCostPrefetch(ctx, accounts)
 	ctx = s.withRPMPrefetch(ctx, accounts)
+	ctx = s.withAntigravityModelCooldownPrefetch(ctx, accounts, requestedModel)
 
 	// 3. 按优先级+最久未用选择（考虑模型支持和混合调度）
 	// needsUpstreamCheck 仅在主选择循环中使用；粘性会话命中时跳过此检查。

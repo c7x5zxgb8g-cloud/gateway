@@ -187,8 +187,9 @@ func TestHandleSmartRetry_LongDelay_ReturnsSwitchError(t *testing.T) {
 	require.True(t, result.switchError.IsStickySession)
 
 	// 验证模型限流已设置
-	require.Len(t, repo.modelRateLimitCalls, 1)
+	require.Len(t, repo.modelRateLimitCalls, 2)
 	require.Equal(t, "claude-sonnet-4-5", repo.modelRateLimitCalls[0].modelKey)
+	require.Equal(t, AntigravityBucketClaude, repo.modelRateLimitCalls[1].modelKey)
 }
 
 // TestHandleSmartRetry_ShortDelay_SmartRetrySuccess 测试智能重试成功
@@ -331,7 +332,7 @@ func TestHandleSmartRetry_ShortDelay_SmartRetryFailed_ReturnsSwitchError(t *test
 	// 验证模型限流已设置：Gemini 同时写入精确模型和家族级 scope
 	require.Len(t, repo.modelRateLimitCalls, 2)
 	require.Equal(t, "gemini-3-flash", repo.modelRateLimitCalls[0].modelKey)
-	require.Equal(t, antigravityGeminiModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+	require.Equal(t, AntigravityBucketGeminiFlash, repo.modelRateLimitCalls[1].modelKey)
 	require.Len(t, upstream.calls, 1, "should have made one retry call (max attempts)")
 }
 
@@ -725,8 +726,9 @@ func TestHandleSmartRetry_NetworkError_ExhaustsRetry(t *testing.T) {
 	require.Len(t, upstream.calls, 1, "should have made one retry call")
 
 	// 验证模型限流已设置
-	require.Len(t, repo.modelRateLimitCalls, 1)
+	require.Len(t, repo.modelRateLimitCalls, 2)
 	require.Equal(t, "claude-sonnet-4-5", repo.modelRateLimitCalls[0].modelKey)
+	require.Equal(t, AntigravityBucketClaude, repo.modelRateLimitCalls[1].modelKey)
 }
 
 // TestHandleSmartRetry_NoRetryDelay_UsesDefaultRateLimit 测试无 retryDelay 时使用默认 1 分钟限流
@@ -782,8 +784,9 @@ func TestHandleSmartRetry_NoRetryDelay_UsesDefaultRateLimit(t *testing.T) {
 	require.True(t, result.switchError.IsStickySession)
 
 	// 验证模型限流已设置
-	require.Len(t, repo.modelRateLimitCalls, 1)
+	require.Len(t, repo.modelRateLimitCalls, 2)
 	require.Equal(t, "claude-sonnet-4-5", repo.modelRateLimitCalls[0].modelKey)
+	require.Equal(t, AntigravityBucketClaude, repo.modelRateLimitCalls[1].modelKey)
 }
 
 // ---------------------------------------------------------------------------
@@ -882,8 +885,9 @@ func TestHandleSmartRetry_ShortDelay_StickySession_FailedRetry_ClearsSession(t *
 	require.Len(t, upstream.calls, 1, "should make exactly 1 retry call (maxAttempts=1)")
 
 	// 验证模型限流已设置
-	require.Len(t, repo.modelRateLimitCalls, 1)
+	require.Len(t, repo.modelRateLimitCalls, 2)
 	require.Equal(t, "claude-sonnet-4-5", repo.modelRateLimitCalls[0].modelKey)
+	require.Equal(t, AntigravityBucketClaude, repo.modelRateLimitCalls[1].modelKey)
 }
 
 // TestHandleSmartRetry_ShortDelay_NonStickySession_FailedRetry_NoDeleteSession
@@ -1229,7 +1233,7 @@ func TestHandleSmartRetry_ShortDelay_NetworkError_StickySession_ClearsSession(t 
 
 	require.Len(t, repo.modelRateLimitCalls, 2)
 	require.Equal(t, "gemini-3-flash", repo.modelRateLimitCalls[0].modelKey)
-	require.Equal(t, antigravityGeminiModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+	require.Equal(t, AntigravityBucketGeminiFlash, repo.modelRateLimitCalls[1].modelKey)
 }
 
 // TestHandleSmartRetry_ShortDelay_503_StickySession_FailedRetry_ClearsSession
@@ -1314,7 +1318,7 @@ func TestHandleSmartRetry_ShortDelay_503_StickySession_FailedRetry_ClearsSession
 	// 验证模型限流已设置：Gemini 同时写入精确模型和家族级 scope
 	require.Len(t, repo.modelRateLimitCalls, 2)
 	require.Equal(t, "gemini-3-pro", repo.modelRateLimitCalls[0].modelKey)
-	require.Equal(t, antigravityGeminiModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+	require.Equal(t, AntigravityBucketGeminiPro, repo.modelRateLimitCalls[1].modelKey)
 }
 
 // TestAntigravityRetryLoop_SmartRetryFailed_StickySession_SwitchErrorPropagates

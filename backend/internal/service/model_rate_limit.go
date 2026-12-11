@@ -6,19 +6,25 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 )
 
 const (
-	modelRateLimitsKey                 = "model_rate_limits"
-	antigravityGeminiModelRateLimitKey = "antigravity:gemini"
-	antigravityArgonModelRateLimitKey  = "antigravity:gemini:argon"
-	openAIImageGenerationRateLimitKey  = "openai:image_generation"
-	openAICodexSparkRateLimitReason    = "openai_codex_spark_rate_limit"
+	modelRateLimitsKey                = "model_rate_limits"
+	openAIImageGenerationRateLimitKey = "openai:image_generation"
+	openAICodexSparkRateLimitReason   = "openai_codex_spark_rate_limit"
 	// anthropicFableRateLimitKey 是 Anthropic 7d_oi（Fable 专属 7d 窗口）限流的
 	// 家族级 scope：命中后所有 Fable 变体（含 [1m] 等后缀）都不再调度到该账号。
 	anthropicFableRateLimitKey = "claude-fable-5"
+
+	// 5 mutually exclusive Antigravity model family cooldown buckets.
+	// A 429 on Flash or Image never cools down Pro/Neon, Argon never cools down
+	// Pro, Image never cools down Flash, and Gemini never cools down Claude.
+	AntigravityBucketGeminiPro   = "ag:gemini-pro"
+	AntigravityBucketGeminiArgon = "ag:gemini-argon"
+	AntigravityBucketGeminiFlash = "ag:gemini-flash"
+	AntigravityBucketGeminiImage = "ag:gemini-image"
+	AntigravityBucketClaude      = "ag:claude"
 )
 
 // isRateLimitActiveForKey 检查指定 key 的限流是否生效
@@ -255,25 +261,75 @@ func isAntigravityGeminiModel(model string) bool {
 	return strings.HasPrefix(normalizeAntigravityModelName(model), "gemini-")
 }
 
-func antigravityModelRateLimitKeys(account *Account, model string) []string {
+// AntigravityModelFamilyBucket classifies an Antigravity model into one of 5
+// mutually exclusive family buckets (ag:gemini-pro, ag:gemini-argon,
+// ag:gemini-flash, ag:gemini-image, ag:claude). Returns "" for models outside
+// these families.
+func AntigravityModelFamilyBucket(model string) string {
+	normalized := normalizeAntigravityModelName(model)
+	if normalized == "" {
+		return ""
+	}
+	switch normalized {
+	case AntigravityBucketGeminiPro,
+		AntigravityBucketGeminiArgon,
+		AntigravityBucketGeminiFlash,
+		AntigravityBucketGeminiImage,
+		AntigravityBucketClaude:
+		return normalized
+	}
+	if strings.HasPrefix(normalized, "claude") {
+		return AntigravityBucketClaude
+	}
+	if strings.Contains(normalized, "-image") {
+		return AntigravityBucketGeminiImage
+	}
+	if strings.Contains(normalized, "argon") {
+		return AntigravityBucketGeminiArgon
+	}
+	if strings.Contains(normalized, "flash") {
+		return AntigravityBucketGeminiFlash
+	}
+	if isAntigravityGeminiProModel(normalized) {
+		return AntigravityBucketGeminiPro
+	}
+	return ""
+}
+
+func isAntigravityGeminiProModel(normalized string) bool {
+	if !strings.HasPrefix(normalized, "gemini-") {
+		return false
+	}
+	if strings.HasPrefix(normalized, "gemini-4-neon") ||
+		strings.HasPrefix(normalized, "gemini-4-carbon") ||
+		strings.HasPrefix(normalized, "gemini-4-hydrogen") ||
+		strings.HasPrefix(normalized, "gemini-pro-agent") ||
+		strings.HasPrefix(normalized, "gemini-2.5-pro") {
+		return true
+	}
+	if strings.HasPrefix(normalized, "gemini-3") && strings.Contains(normalized, "-pro") {
+		return true
+	}
+	return strings.Contains(normalized, "-pro")
+}
+
+// AntigravityModelCooldownBuckets returns the exact model key plus its single
+// mutually exclusive Antigravity family bucket (if classified and distinct from
+// model).
+func AntigravityModelCooldownBuckets(model string) []string {
 	model = strings.TrimSpace(model)
 	if model == "" {
 		return nil
 	}
 	keys := []string{model}
-	if isAntigravityGeminiModel(model) && !isAntigravityGeminiImageModel(model) && model != antigravityGeminiModelRateLimitKey {
-		familyKey := antigravityGeminiModelRateLimitKey
-		// Pro has a separate Argon quota pool. Ultra and unknown plans retain
-		// the shared Gemini scope; Argon variants still cool down together.
-		if account != nil && strings.EqualFold(strings.TrimSpace(antigravity.TierIDToPlanType(account.GetCredential("plan_type"))), "Pro") {
-			normalized := normalizeAntigravityModelName(model)
-			if normalized == "gemini-4-argon" || strings.HasPrefix(normalized, "gemini-4-argon-") {
-				familyKey = antigravityArgonModelRateLimitKey
-			}
-		}
-		keys = append(keys, familyKey)
+	if family := AntigravityModelFamilyBucket(model); family != "" && family != model {
+		keys = append(keys, family)
 	}
 	return keys
+}
+
+func antigravityModelRateLimitKeys(_ *Account, model string) []string {
+	return AntigravityModelCooldownBuckets(model)
 }
 
 func isAntigravityGeminiImageModel(model string) bool {

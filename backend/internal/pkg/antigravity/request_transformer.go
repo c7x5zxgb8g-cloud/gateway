@@ -1,6 +1,7 @@
 package antigravity
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -48,6 +49,9 @@ type TransformOptions struct {
 	// 为空时使用默认模板（包含 [IDENTITY_PATCH] 及 SYSTEM_PROMPT_BEGIN 标记）。
 	IdentityPatch string
 	EnableMCPXML  bool
+	// SignatureResolver 可选：按 toolID（tool_use.id，thinking 块传 ""）解析缓存的真实 thoughtSignature。
+	// 返回值仅在满足 IsRealThoughtSignature（len >= 32 且非 dummy）时采纳，否则继续走默认回退逻辑。
+	SignatureResolver func(toolID string) (string, bool)
 }
 
 func DefaultTransformOptions() TransformOptions {
@@ -133,7 +137,7 @@ func TransformClaudeToGeminiWithContext(ctx context.Context, claudeReq *ClaudeRe
 	allowDummyThought := strings.HasPrefix(targetModel, "gemini-")
 
 	// 1. 构建 contents
-	contents, messageSystemParts, strippedThinking, err := buildContents(claudeReq.Messages, toolIDToName, isThinkingEnabled, allowDummyThought, gemini.SupportsMultimodalFunctionResponses(targetModel))
+	contents, messageSystemParts, strippedThinking, err := buildContents(claudeReq.Messages, toolIDToName, isThinkingEnabled, allowDummyThought, gemini.SupportsMultimodalFunctionResponses(targetModel), opts.SignatureResolver)
 	if err != nil {
 		return nil, fmt.Errorf("build contents: %w", err)
 	}
@@ -450,7 +454,7 @@ func buildSystemInstruction(system json.RawMessage, modelName string, opts Trans
 // the contents in the prompt, and Gemini's implicit cache only matches a prompt
 // prefix, so a notice appended there would change every request's prefix and
 // leave the whole conversation uncached.
-func buildContents(messages []ClaudeMessage, toolIDToName map[string]string, isThinkingEnabled, allowDummyThought, multimodalToolResults bool) ([]GeminiContent, []GeminiPart, bool, error) {
+func buildContents(messages []ClaudeMessage, toolIDToName map[string]string, isThinkingEnabled, allowDummyThought, multimodalToolResults bool, sigResolver func(toolID string) (string, bool)) ([]GeminiContent, []GeminiPart, bool, error) {
 	var contents []GeminiContent
 	var systemParts []GeminiPart
 	// Notices that follow a model turn wait for the next user turn: a
@@ -465,7 +469,7 @@ func buildContents(messages []ClaudeMessage, toolIDToName map[string]string, isT
 			role = "model"
 		}
 
-		parts, strippedThisMsg, err := buildParts(msg.Content, toolIDToName, allowDummyThought, multimodalToolResults)
+		parts, strippedThisMsg, err := buildPartsWithSignatureResolver(msg.Content, toolIDToName, allowDummyThought, multimodalToolResults, sigResolver)
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("build parts for message %d: %w", i, err)
 		}
@@ -511,11 +515,17 @@ func buildContents(messages []ClaudeMessage, toolIDToName map[string]string, isT
 				}
 			}
 			if !hasThoughtPart && len(parts) > 0 {
-				// 在开头添加 dummy thinking block
+				prefillSig := DummyThoughtSignature
+				if sigResolver != nil {
+					if resolved, ok := sigResolver(""); ok && IsRealThoughtSignature(resolved) {
+						prefillSig = strings.TrimSpace(resolved)
+					}
+				}
+				// 在开头添加 thinking block（优先真实 session signature，缺失时使用 dummy）
 				parts = append([]GeminiPart{{
 					Text:             "Thinking...",
 					Thought:          true,
-					ThoughtSignature: DummyThoughtSignature,
+					ThoughtSignature: prefillSig,
 				}}, parts...)
 			}
 		}
@@ -576,9 +586,113 @@ func isPlainTextPart(p GeminiPart) bool {
 // 导出供跨包使用（如 gemini_native_signature_cleaner 跨账号修复）
 const DummyThoughtSignature = "skip_thought_signature_validator"
 
+// ThoughtSignatureMinRealLength is the minimum byte length of a real upstream thought signature.
+// Note that DummyThoughtSignature itself is 32 bytes long, so placeholder checks must always apply.
+const ThoughtSignatureMinRealLength = 32
+
+// dummyThoughtSignaturePlaceholder is the documented Gemini placeholder thought signature.
+const dummyThoughtSignaturePlaceholder = "context_engineering_is_the_way_to_go"
+
+// IsRealThoughtSignature reports whether sig (after trimming whitespace) is a real,
+// non-placeholder thought signature (len >= ThoughtSignatureMinRealLength and not a known dummy).
+func IsRealThoughtSignature(sig string) bool {
+	trimmed := strings.TrimSpace(sig)
+	if len(trimmed) < ThoughtSignatureMinRealLength {
+		return false
+	}
+	return !isDummyThoughtSignature(trimmed)
+}
+
+func isDummyThoughtSignature(sig string) bool {
+	trimmed := strings.TrimSpace(sig)
+	if trimmed == "" {
+		return false
+	}
+	if strings.EqualFold(trimmed, DummyThoughtSignature) || strings.EqualFold(trimmed, dummyThoughtSignaturePlaceholder) {
+		return true
+	}
+	// Strip optional prefix such as "vertex-thought-v1:skip_thought_signature_validator".
+	if idx := strings.LastIndex(trimmed, ":"); idx >= 0 {
+		suffix := strings.TrimSpace(trimmed[idx+1:])
+		if strings.EqualFold(suffix, DummyThoughtSignature) || strings.EqualFold(suffix, dummyThoughtSignaturePlaceholder) {
+			return true
+		}
+	}
+	return false
+}
+
+// StripThinkingCacheControl removes illegal cache_control fields from Claude
+// thinking/redacted_thinking content blocks in a message's raw JSON content array.
+// Non-array content or content without cache_control is returned unchanged.
+func StripThinkingCacheControl(content json.RawMessage) json.RawMessage {
+	if len(content) == 0 || !bytes.Contains(content, []byte("cache_control")) {
+		return content
+	}
+	var rawBlocks []map[string]any
+	if err := json.Unmarshal(content, &rawBlocks); err != nil {
+		return content
+	}
+	changed := false
+	for _, block := range rawBlocks {
+		blockType, _ := block["type"].(string)
+		if blockType == "thinking" || blockType == "redacted_thinking" {
+			if _, exists := block["cache_control"]; exists {
+				delete(block, "cache_control")
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return content
+	}
+	sanitized, err := json.Marshal(rawBlocks)
+	if err != nil {
+		return content
+	}
+	return sanitized
+}
+
+func resolveToolThoughtSignature(blockSignature, toolID string, allowDummyThought bool, resolver func(toolID string) (string, bool)) string {
+	if resolver != nil {
+		if resolved, ok := resolver(toolID); ok && IsRealThoughtSignature(resolved) {
+			return strings.TrimSpace(resolved)
+		}
+	}
+	if blockSignature != "" && (allowDummyThought || !isDummyThoughtSignature(blockSignature)) {
+		return blockSignature
+	}
+	if allowDummyThought {
+		return DummyThoughtSignature
+	}
+	return ""
+}
+
+func resolveThinkingThoughtSignature(blockSignature string, allowDummyThought bool, resolver func(toolID string) (string, bool)) string {
+	trimmedBlockSig := strings.TrimSpace(blockSignature)
+	if IsRealThoughtSignature(trimmedBlockSig) {
+		return trimmedBlockSig
+	}
+	if resolver != nil {
+		if resolved, ok := resolver(""); ok && IsRealThoughtSignature(resolved) {
+			return strings.TrimSpace(resolved)
+		}
+	}
+	if blockSignature != "" && (allowDummyThought || !isDummyThoughtSignature(blockSignature)) {
+		return blockSignature
+	}
+	if allowDummyThought {
+		return DummyThoughtSignature
+	}
+	return ""
+}
+
 // buildParts 构建消息的 parts
 // allowDummyThought: 只有 Gemini 模型支持 dummy thought signature
 func buildParts(content json.RawMessage, toolIDToName map[string]string, allowDummyThought, multimodalToolResults bool) ([]GeminiPart, bool, error) {
+	return buildPartsWithSignatureResolver(content, toolIDToName, allowDummyThought, multimodalToolResults, nil)
+}
+
+func buildPartsWithSignatureResolver(content json.RawMessage, toolIDToName map[string]string, allowDummyThought, multimodalToolResults bool, sigResolver func(toolID string) (string, bool)) ([]GeminiPart, bool, error) {
 	var parts []GeminiPart
 	strippedThinking := false
 
@@ -590,6 +704,9 @@ func buildParts(content json.RawMessage, toolIDToName map[string]string, allowDu
 		}
 		return parts, false, nil
 	}
+
+	// 安全剥离 Claude thinking 块上非法的 cache_control 字段
+	content = StripThinkingCacheControl(content)
 
 	// 解析为内容块数组
 	var blocks []ContentBlock
@@ -612,20 +729,19 @@ func buildParts(content json.RawMessage, toolIDToName map[string]string, allowDu
 				Thought: true,
 			}
 			// signature 处理：
+			// - 优先保留已有真实签名或通过 SignatureResolver 回填缓存的真实签名
 			// - Claude 模型（allowDummyThought=false）：必须是上游返回的真实 signature（dummy 视为缺失）
-			// - Gemini 模型（allowDummyThought=true）：优先透传真实 signature，缺失时使用 dummy signature
-			if block.Signature != "" && (allowDummyThought || block.Signature != DummyThoughtSignature) {
-				part.ThoughtSignature = block.Signature
-			} else if !allowDummyThought {
+			// - Gemini 模型（allowDummyThought=true）：缺失时使用 dummy signature
+			sig := resolveThinkingThoughtSignature(block.Signature, allowDummyThought, sigResolver)
+			if sig != "" {
+				part.ThoughtSignature = sig
+			} else {
 				// Claude 模型需要有效 signature；在缺失时降级为普通文本，并在上层禁用 thinking mode。
 				if strings.TrimSpace(block.Thinking) != "" {
 					parts = append(parts, GeminiPart{Text: block.Thinking})
 				}
 				strippedThinking = true
 				continue
-			} else {
-				// Gemini 模型使用 dummy signature
-				part.ThoughtSignature = DummyThoughtSignature
 			}
 			parts = append(parts, part)
 
@@ -653,12 +769,11 @@ func buildParts(content json.RawMessage, toolIDToName map[string]string, allowDu
 				},
 			}
 			// tool_use 的 signature 处理：
+			// - 优先通过 SignatureResolver(block.ID) 回填缓存的真实签名
 			// - Claude 模型（allowDummyThought=false）：必须是上游返回的真实 signature（dummy 视为缺失）
 			// - Gemini 模型（allowDummyThought=true）：优先透传真实 signature，缺失时使用 dummy signature
-			if block.Signature != "" && (allowDummyThought || block.Signature != DummyThoughtSignature) {
-				part.ThoughtSignature = block.Signature
-			} else if allowDummyThought {
-				part.ThoughtSignature = DummyThoughtSignature
+			if sig := resolveToolThoughtSignature(block.Signature, block.ID, allowDummyThought, sigResolver); sig != "" {
+				part.ThoughtSignature = sig
 			}
 			parts = append(parts, part)
 

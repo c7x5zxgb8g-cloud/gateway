@@ -36,6 +36,8 @@ type RateLimitService struct {
 	// ratelimit_service_ollama_429.go for how real-Ollama 429s schedule an async
 	// probe to learn the true usage-window reset.
 	ollamaCloudUsageProbe ollamaCloudUsageProbeScheduler
+	accountFSMService     *AccountFSMService
+	modelCooldownCache    antigravityModelCooldownWriter
 	usageCacheMu          sync.RWMutex
 	usageCache            map[int64]*geminiUsageCacheEntry
 
@@ -47,6 +49,13 @@ type RateLimitService struct {
 type AccountRuntimeBlocker interface {
 	BlockAccountScheduling(account *Account, until time.Time, reason string)
 	ClearAccountSchedulingBlock(accountID int64)
+}
+
+// antigravityModelCooldownWriter is a narrow interface satisfied by ModelCooldownCache
+// so RateLimitService can write model-scoped cooldowns (e.g., 24h grayscale 403)
+// without coupling to the full cooldown cache port.
+type antigravityModelCooldownWriter interface {
+	SetCooldown(ctx context.Context, accountID int64, bucketKey string, until time.Time, reason string, hard bool) error
 }
 
 // SuccessfulTestRecoveryResult 表示测试成功后恢复了哪些运行时状态。
@@ -94,6 +103,11 @@ const (
 	openAI403CooldownMinutesDefault = 10
 	openAI403DisableThreshold       = 3
 	openAI403CounterWindowMinutes   = 180
+
+	antigravityModelGrayscaleCooldownDuration  = 24 * time.Hour
+	antigravityModelGrayscaleCooldownReason    = "model_grayscale_403"
+	antigravityValidationFallbackQuarantineTTL = 24 * time.Hour
+	antigravityUnclassified403FallbackTempTTL  = 10 * time.Minute
 )
 
 // NewRateLimitService 创建RateLimitService实例
@@ -134,6 +148,22 @@ func (s *RateLimitService) SetTokenCacheInvalidator(invalidator TokenCacheInvali
 
 func (s *RateLimitService) SetAccountRuntimeBlocker(blocker AccountRuntimeBlocker) {
 	s.runtimeBlocker = blocker
+}
+
+// SetAccountFSMService 设置账号生命周期状态机服务（可选依赖，供 Antigravity 403 语义路由使用）
+func (s *RateLimitService) SetAccountFSMService(fsm *AccountFSMService) {
+	if s == nil {
+		return
+	}
+	s.accountFSMService = fsm
+}
+
+// SetModelCooldownCache 设置独立模型冷却缓存（可选依赖，由 ModelCooldownCache 实现）
+func (s *RateLimitService) SetModelCooldownCache(cache antigravityModelCooldownWriter) {
+	if s == nil {
+		return
+	}
+	s.modelCooldownCache = cache
 }
 
 func (s *RateLimitService) IsOpenAIAdvancedSchedulerStickyWeightedEnabled(ctx context.Context) bool {
@@ -580,7 +610,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			upstreamMsg,
 			truncateForLog(responseBody, 1024),
 		)
-		shouldDisable = s.handle403(ctx, account, upstreamMsg, responseBody)
+		shouldDisable = s.handle403(ctx, account, upstreamMsg, responseBody, firstRequestedModel(requestedModel))
 	case 429:
 		s.handle429(ctx, account, headers, responseBody)
 		shouldDisable = false
@@ -1012,7 +1042,7 @@ func buildForbiddenErrorMessage(prefix string, upstreamMsg string, responseBody 
 
 // handle403 处理 403 Forbidden 错误。Cloudflare 1010 是请求/边缘级拦截，
 // 不应将其视为账号级故障；其他真实 403 继续按平台策略处理。
-func (s *RateLimitService) handle403(ctx context.Context, account *Account, upstreamMsg string, responseBody []byte) (shouldDisable bool) {
+func (s *RateLimitService) handle403(ctx context.Context, account *Account, upstreamMsg string, responseBody []byte, requestedModel string) (shouldDisable bool) {
 	if isCloudflareBotBlockResponse(responseBody) {
 		slog.Warn(
 			"403_cloudflare_bot_block_skips_account_penalty",
@@ -1024,7 +1054,7 @@ func (s *RateLimitService) handle403(ctx context.Context, account *Account, upst
 	}
 
 	if account.Platform == PlatformAntigravity {
-		return s.handleAntigravity403(ctx, account, upstreamMsg, responseBody)
+		return s.handleAntigravity403(ctx, account, upstreamMsg, responseBody, requestedModel)
 	}
 	// Kimi reports its transient per-account concurrency/business limit as a 403.
 	// Keep the normal 403 failover signal (true), but never feed this exact message
@@ -1185,16 +1215,312 @@ func isCloudflareBotBlockCode(value any) bool {
 	}
 }
 
-// handleAntigravity403 处理 Antigravity 平台的 403 错误
-// validation（需要验证）→ 永久 SetError（需人工去 Google 验证后恢复）
-// violation（违规封号）→ 永久 SetError（需人工处理）
-// generic（通用禁止）→ 永久 SetError
-func (s *RateLimitService) handleAntigravity403(ctx context.Context, account *Account, upstreamMsg string, responseBody []byte) (shouldDisable bool) {
-	fbType := classifyForbiddenType(string(responseBody))
+type antigravity403Kind string
 
-	switch fbType {
-	case forbiddenTypeValidation:
-		// VALIDATION_REQUIRED: 永久禁用，需人工去 Google 验证后手动恢复
+const (
+	antigravity403RegionBlocked  antigravity403Kind = "region_blocked"
+	antigravity403ModelGrayscale antigravity403Kind = "model_grayscale"
+	antigravity403Validation     antigravity403Kind = "validation_required"
+	antigravity403TOSViolation   antigravity403Kind = "tos_violation"
+	antigravity403Unclassified   antigravity403Kind = "unclassified"
+)
+
+var (
+	antigravityRegion403Keywords = []string{
+		"user location is not supported",
+		"location is not supported",
+		"location_not_supported",
+		"country is not supported",
+		"region is not supported",
+		"territory is not supported",
+		"country, region, or territory not supported",
+		"country/region/territory not supported",
+		"unsupported_country_region_territory",
+		"not available in your country",
+		"not available in your region",
+		"not supported in your region",
+		"not supported in your country",
+		"geo-restricted",
+		"geo restricted",
+	}
+
+	antigravityModelGrayscaleKeywords = []string{
+		"model_not_supported",
+		"model not supported",
+		"model is not supported",
+		"model_not_enabled",
+		"model not enabled",
+		"model is not enabled",
+		"not enabled for this model",
+		"not enabled for model",
+		"model_access_denied",
+		"model access denied",
+		"access denied for model",
+		"access denied for this model",
+		"does not have access to model",
+		"does not have access to this model",
+		"do not have access to model",
+		"do not have access to this model",
+		"no access to model",
+		"no access to this model",
+		"not authorized to access model",
+		"not authorized to use model",
+		"not allowed to use model",
+		"not permitted to use this model",
+		"model is restricted",
+		"model is not available",
+		"model not available",
+		"requested model is not",
+	}
+)
+
+type antigravityRPCErrorDetail struct {
+	Type     string         `json:"@type"`
+	Reason   string         `json:"reason"`
+	Domain   string         `json:"domain"`
+	Metadata map[string]any `json:"metadata"`
+}
+
+func (d antigravityRPCErrorDetail) metadataString(key string) string {
+	if d.Metadata == nil {
+		return ""
+	}
+	raw, ok := d.Metadata[key]
+	if !ok || raw == nil {
+		return ""
+	}
+	if str, ok := raw.(string); ok {
+		return strings.TrimSpace(str)
+	}
+	return ""
+}
+
+type antigravityRPCErrorPayload struct {
+	Message string                      `json:"message"`
+	Status  string                      `json:"status"`
+	Details []antigravityRPCErrorDetail `json:"details"`
+}
+
+type antigravityRPCErrorEnvelope struct {
+	Error *antigravityRPCErrorPayload `json:"error"`
+}
+
+func parseAntigravityRPCError(body []byte) *antigravityRPCErrorPayload {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var envelopes []antigravityRPCErrorEnvelope
+		if err := json.Unmarshal(trimmed, &envelopes); err == nil {
+			for _, env := range envelopes {
+				if env.Error != nil {
+					return env.Error
+				}
+			}
+		}
+		return nil
+	}
+	var env antigravityRPCErrorEnvelope
+	if err := json.Unmarshal(trimmed, &env); err == nil && env.Error != nil {
+		return env.Error
+	}
+	return nil
+}
+
+func classifyAntigravity403(responseBody []byte, upstreamMsg string, requestedModel string, resolvedModelKey string) (antigravity403Kind, string) {
+	payload := parseAntigravityRPCError(responseBody)
+	combinedLower := strings.ToLower(strings.TrimSpace(string(responseBody) + " " + upstreamMsg))
+
+	var detailReasons []string
+	var detailModel string
+	var statusUpper string
+	if payload != nil {
+		statusUpper = strings.ToUpper(strings.TrimSpace(payload.Status))
+		for _, d := range payload.Details {
+			if r := strings.ToUpper(strings.TrimSpace(d.Reason)); r != "" {
+				detailReasons = append(detailReasons, r)
+			}
+			if detailModel == "" {
+				if m := d.metadataString("model"); m != "" {
+					detailModel = m
+				}
+			}
+		}
+	}
+
+	// 1. Explicit VALIDATION_REQUIRED (account verification / challenge)
+	for _, r := range detailReasons {
+		if r == "VALIDATION_REQUIRED" || r == "ACCOUNT_VALIDATION_REQUIRED" {
+			return antigravity403Validation, ""
+		}
+	}
+	if classifyForbiddenType(combinedLower) == forbiddenTypeValidation {
+		return antigravity403Validation, ""
+	}
+
+	// 2. Explicit TOS_VIOLATION (account suspended / terms of service violation)
+	for _, r := range detailReasons {
+		if r == "TOS_VIOLATION" || r == "TERMS_OF_SERVICE_VIOLATION" || r == "ACCOUNT_SUSPENDED" || r == "ACCOUNT_DISABLED" {
+			return antigravity403TOSViolation, ""
+		}
+	}
+	if classifyForbiddenType(combinedLower) == forbiddenTypeViolation ||
+		strings.Contains(combinedLower, "tos_violation") ||
+		strings.Contains(combinedLower, "account suspended") ||
+		strings.Contains(combinedLower, "account has been suspended") {
+		return antigravity403TOSViolation, ""
+	}
+
+	// 3. Egress IP Region / Geo 403 (proxy / exit location unsupported)
+	for _, r := range detailReasons {
+		switch r {
+		case "LOCATION_NOT_SUPPORTED",
+			"USER_LOCATION_NOT_SUPPORTED",
+			"REGION_NOT_SUPPORTED",
+			"COUNTRY_NOT_SUPPORTED",
+			"GEO_RESTRICTED",
+			"UNSUPPORTED_REGION",
+			"UNSUPPORTED_LOCATION",
+			"UNSUPPORTED_COUNTRY_REGION_TERRITORY":
+			return antigravity403RegionBlocked, ""
+		}
+	}
+	for _, kw := range antigravityRegion403Keywords {
+		if strings.Contains(combinedLower, kw) {
+			return antigravity403RegionBlocked, ""
+		}
+	}
+
+	// 4. Model Grayscale / Model-Scoped Access 403
+	targetModel := strings.TrimSpace(resolvedModelKey)
+	if targetModel == "" {
+		targetModel = strings.TrimSpace(requestedModel)
+	}
+	if targetModel == "" {
+		targetModel = strings.TrimSpace(detailModel)
+	}
+	if targetModel != "" && isAntigravityModelGrayscale403(detailReasons, detailModel, statusUpper, combinedLower, requestedModel, resolvedModelKey) {
+		return antigravity403ModelGrayscale, targetModel
+	}
+
+	// 5. Unclassified 403
+	return antigravity403Unclassified, ""
+}
+
+func isAntigravityModelGrayscale403(
+	detailReasons []string,
+	detailModel string,
+	statusUpper string,
+	combinedLower string,
+	requestedModel string,
+	resolvedModelKey string,
+) bool {
+	for _, r := range detailReasons {
+		switch r {
+		case "MODEL_NOT_SUPPORTED",
+			"MODEL_ACCESS_DENIED",
+			"MODEL_NOT_ENABLED",
+			"MODEL_NOT_AVAILABLE",
+			"MODEL_NOT_ALLOWED",
+			"MODEL_PERMISSION_DENIED",
+			"MODEL_FORBIDDEN":
+			return true
+		}
+	}
+
+	for _, kw := range antigravityModelGrayscaleKeywords {
+		if strings.Contains(combinedLower, kw) {
+			return true
+		}
+	}
+
+	isPermissionDenied := statusUpper == "PERMISSION_DENIED" ||
+		strings.Contains(combinedLower, "permission_denied") ||
+		strings.Contains(combinedLower, "permission denied") ||
+		strings.Contains(combinedLower, "access denied")
+	if !isPermissionDenied {
+		return false
+	}
+	if strings.TrimSpace(detailModel) != "" {
+		return true
+	}
+	if reqLower := strings.ToLower(strings.TrimSpace(requestedModel)); reqLower != "" && strings.Contains(combinedLower, reqLower) {
+		return true
+	}
+	if resLower := strings.ToLower(strings.TrimSpace(resolvedModelKey)); resLower != "" && strings.Contains(combinedLower, resLower) {
+		return true
+	}
+	if strings.Contains(combinedLower, "model") {
+		return true
+	}
+	return false
+}
+
+// handleAntigravity403 处理 Antigravity 平台的 403 错误（4+1 语义路由）：
+// 1. region_blocked (出口 IP 地区不支持) → shouldDisable=false，不标记错误，记录代理地区异常以便立刻切号
+// 2. model_grayscale (单模型灰度/权限 403) → shouldDisable=false，写入 24h 模型级硬冷却，其余模型保持健康
+// 3. validation_required (账号验证/挑战) → 通知 FSM 进入 Quarantined（停调度/停配额拉取/驱逐客户端/喂 ASN 熔断），不置 Dead
+// 4. tos_violation (明确违规/封禁) → 通知 FSM 进入 Dead（status='error'/schedulable=false/驱逐客户端/喂 ASN 熔断）
+// 5. unclassified (未分类 403) → 通知 FSM 进入 Suspect（避免瞬时或模糊 403 直接永久杀号）
+func (s *RateLimitService) handleAntigravity403(ctx context.Context, account *Account, upstreamMsg string, responseBody []byte, requestedModel string) (shouldDisable bool) {
+	if account == nil {
+		return false
+	}
+
+	resolvedModelKey := ""
+	if strings.TrimSpace(requestedModel) != "" {
+		resolvedModelKey = strings.TrimSpace(resolveFinalAntigravityModelKey(ctx, account, requestedModel))
+	}
+
+	kind, modelKey := classifyAntigravity403(responseBody, upstreamMsg, requestedModel, resolvedModelKey)
+
+	switch kind {
+	case antigravity403RegionBlocked:
+		var proxyID int64
+		if account.ProxyID != nil {
+			proxyID = *account.ProxyID
+		}
+		slog.Warn(
+			"antigravity_403_region_blocked_skips_account_penalty",
+			"account_id", account.ID,
+			"proxy_id", proxyID,
+			"requested_model", requestedModel,
+			"upstream_message", upstreamMsg,
+		)
+		return false
+
+	case antigravity403ModelGrayscale:
+		until := time.Now().UTC().Add(antigravityModelGrayscaleCooldownDuration)
+		if s.modelCooldownCache != nil && modelKey != "" {
+			if err := s.modelCooldownCache.SetCooldown(
+				ctx,
+				account.ID,
+				modelKey,
+				until,
+				antigravityModelGrayscaleCooldownReason,
+				true,
+			); err != nil {
+				slog.Warn(
+					"antigravity_403_model_grayscale_cooldown_write_failed",
+					"account_id", account.ID,
+					"model", modelKey,
+					"error", err,
+				)
+			}
+		}
+		slog.Warn(
+			"antigravity_403_model_grayscale_cooldown",
+			"account_id", account.ID,
+			"model", modelKey,
+			"requested_model", requestedModel,
+			"until", until.Format(time.RFC3339),
+			"cooldown_cache_configured", s.modelCooldownCache != nil,
+			"upstream_message", upstreamMsg,
+		)
+		return false
+
+	case antigravity403Validation:
 		msg := buildForbiddenErrorMessage(
 			"Validation required (403):",
 			upstreamMsg,
@@ -1204,30 +1530,89 @@ func (s *RateLimitService) handleAntigravity403(ctx context.Context, account *Ac
 		if validationURL := extractValidationURL(string(responseBody)); validationURL != "" {
 			msg += " | validation_url: " + validationURL
 		}
-		s.handleAuthError(ctx, account, msg)
+		if s.accountFSMService != nil {
+			s.notifyAccountSchedulingBlocked(account, time.Time{}, "validation_required")
+			if _, err := s.accountFSMService.OnUpstreamOutcome(ctx, account.ID, UpstreamOutcome{
+				Kind:         OutcomeValidationRequired,
+				Reason:       "validation_required",
+				ErrorMessage: msg,
+			}); err != nil {
+				slog.Warn("antigravity_403_validation_fsm_failed", "account_id", account.ID, "error", err)
+				s.applyAntigravityTempQuarantineFallback(ctx, account, antigravityValidationFallbackQuarantineTTL, "validation_required", msg)
+			}
+			return true
+		}
+		// Legacy unit-test fallback when FSM is not wired: preserve safe quarantine/temp-unschedulable without permanently killing the account.
+		s.applyAntigravityTempQuarantineFallback(ctx, account, antigravityValidationFallbackQuarantineTTL, "validation_required", msg)
 		return true
 
-	case forbiddenTypeViolation:
-		// 违规封号: 永久禁用，需人工处理
+	case antigravity403TOSViolation:
 		msg := buildForbiddenErrorMessage(
 			"Account violation (403):",
 			upstreamMsg,
 			responseBody,
 			"terms of service violation",
 		)
-		s.handleAuthError(ctx, account, msg)
+		if s.accountFSMService != nil {
+			s.notifyAccountSchedulingBlocked(account, time.Time{}, "tos_violation")
+			if _, err := s.accountFSMService.OnUpstreamOutcome(ctx, account.ID, UpstreamOutcome{
+				Kind:         OutcomeTOSViolation,
+				Reason:       "tos_violation",
+				ErrorMessage: msg,
+			}); err != nil {
+				slog.Warn("antigravity_403_tos_violation_fsm_failed", "account_id", account.ID, "error", err)
+				if s.accountRepo != nil {
+					s.handleAuthError(ctx, account, msg)
+				}
+			}
+			return true
+		}
+		if s.accountRepo != nil {
+			s.handleAuthError(ctx, account, msg)
+		}
 		return true
 
 	default:
-		// 通用 403: 保持原有行为
 		msg := buildForbiddenErrorMessage(
 			"Access forbidden (403):",
 			upstreamMsg,
 			responseBody,
-			"account may be suspended or lack permissions",
+			"unclassified forbidden response",
 		)
-		s.handleAuthError(ctx, account, msg)
-		return true
+		if s.accountFSMService != nil {
+			res, err := s.accountFSMService.OnUpstreamOutcome(ctx, account.ID, UpstreamOutcome{
+				Kind:         OutcomeForbiddenUnclassified,
+				Reason:       "unclassified_403",
+				ErrorMessage: msg,
+			})
+			if err != nil {
+				slog.Warn("antigravity_403_unclassified_fsm_failed", "account_id", account.ID, "error", err)
+				s.applyAntigravityTempQuarantineFallback(ctx, account, antigravityUnclassified403FallbackTempTTL, "unclassified_403", msg)
+				return false
+			}
+			if res != nil && (res.ToState == AccountLifecycleQuarantined || res.ToState == AccountLifecycleDead) {
+				s.notifyAccountSchedulingBlocked(account, time.Time{}, "unclassified_403")
+				return true
+			}
+			return false
+		}
+		// Legacy fallback when FSM is not wired: avoid permanently killing the account on an ambiguous 403.
+		s.applyAntigravityTempQuarantineFallback(ctx, account, antigravityUnclassified403FallbackTempTTL, "unclassified_403", msg)
+		return false
+	}
+}
+
+func (s *RateLimitService) applyAntigravityTempQuarantineFallback(ctx context.Context, account *Account, ttl time.Duration, blockReason string, msg string) {
+	if account == nil {
+		return
+	}
+	until := time.Now().UTC().Add(ttl)
+	s.notifyAccountSchedulingBlocked(account, until, blockReason)
+	if s.accountRepo == nil {
+		return
+	}
+	if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, until, msg); err != nil {
+		slog.Warn("antigravity_403_temp_quarantine_fallback_failed", "account_id", account.ID, "reason", blockReason, "error", err)
 	}
 }
 

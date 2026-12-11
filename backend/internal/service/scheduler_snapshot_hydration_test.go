@@ -228,7 +228,7 @@ func TestGatewaySelectAccountWithLoadAwareness_SkipsAntigravityGeminiFamilyRateL
 				Extra: map[string]any{
 					"mixed_scheduling": true,
 					modelRateLimitsKey: map[string]any{
-						antigravityGeminiModelRateLimitKey: map[string]any{
+						AntigravityBucketGeminiFlash: map[string]any{
 							"rate_limit_reset_at": resetAt,
 						},
 					},

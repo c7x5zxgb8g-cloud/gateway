@@ -135,6 +135,7 @@ func provideCleanup(
 	openAIAutoReset *service.OpenAIQuotaAutoResetService,
 	promptAudit *securityaudit.PromptService,
 	pluginManager *service.PluginManager,
+	modelCooldownCache *repository.ModelCooldownCacheRepo,
 ) func() {
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -416,6 +417,12 @@ func provideCleanup(
 			{"OpenCodeGoUsageService", func() error {
 				if opencodeGoUsage != nil {
 					opencodeGoUsage.Stop()
+				}
+				return nil
+			}},
+			{"ModelCooldownCacheRepo", func() error {
+				if modelCooldownCache != nil {
+					return modelCooldownCache.Close()
 				}
 				return nil
 			}},

@@ -14,13 +14,12 @@ import (
 
 func TestAntigravityModelRateLimits_ProArgonQuotaIsolation(t *testing.T) {
 	plans := []struct {
-		name     string
-		value    any
-		separate bool
+		name  string
+		value any
 	}{
-		{name: "Pro", value: "Pro", separate: true},
-		{name: "normalized Pro", value: " pro ", separate: true},
-		{name: "Pro tier ID", value: "g1-pro-tier", separate: true},
+		{name: "Pro", value: "Pro"},
+		{name: "normalized Pro", value: " pro "},
+		{name: "Pro tier ID", value: "g1-pro-tier"},
 		{name: "Ultra", value: "Ultra"},
 		{name: "Ultra tier ID", value: "g1-ultra-tier"},
 		{name: "Ultra lite tier ID", value: "g1-ultra-lite-tier"},
@@ -39,13 +38,19 @@ func TestAntigravityModelRateLimits_ProArgonQuotaIsolation(t *testing.T) {
 			name:      "Argon exhausted",
 			exhausted: "gemini-4-argon-high",
 			same:      []string{"gemini-4-argon-high", "gemini-4-argon-low", "gemini-4-argon-medium", "client-argon"},
-			other:     []string{"gemini-3.8-flash", "gemini-2.5-pro"},
+			other:     []string{"gemini-3.8-flash", "gemini-2.5-pro", "gemini-3-pro-image", "claude-sonnet-4-6"},
 		},
 		{
-			name:      "other Gemini exhausted",
+			name:      "Flash exhausted",
 			exhausted: "gemini-3.8-flash",
-			same:      []string{"gemini-3.8-flash", "gemini-2.5-pro"},
-			other:     []string{"gemini-4-argon-high", "gemini-4-argon-low", "gemini-4-argon-medium", "client-argon"},
+			same:      []string{"gemini-3.8-flash"},
+			other:     []string{"gemini-2.5-pro", "gemini-4-argon-high", "gemini-4-argon-low", "gemini-4-argon-medium", "client-argon", "gemini-3-pro-image", "claude-sonnet-4-6"},
+		},
+		{
+			name:      "Pro exhausted",
+			exhausted: "gemini-2.5-pro",
+			same:      []string{"gemini-2.5-pro"},
+			other:     []string{"gemini-3.8-flash", "gemini-4-argon-high", "gemini-3-pro-image", "claude-sonnet-4-6"},
 		},
 	}
 	for _, plan := range plans {
@@ -91,12 +96,8 @@ func TestAntigravityModelRateLimits_ProArgonQuotaIsolation(t *testing.T) {
 					require.Positive(t, snapshot.GetRateLimitRemainingTime(model), "exhausted pool: %s", model)
 				}
 				for _, model := range pool.other {
-					require.Equal(t, plan.separate, snapshot.IsSchedulableForModel(model), "other pool: %s", model)
-					require.Equal(t, !plan.separate, snapshot.GetRateLimitRemainingTime(model) > 0, "other pool: %s", model)
-				}
-				for _, model := range []string{"gemini-3-pro-image", "claude-sonnet-4-6"} {
-					require.True(t, snapshot.IsSchedulableForModel(model), "unrelated model: %s", model)
-					require.Zero(t, snapshot.GetRateLimitRemainingTime(model))
+					require.True(t, snapshot.IsSchedulableForModel(model), "unrelated pool: %s", model)
+					require.Zero(t, snapshot.GetRateLimitRemainingTime(model), "unrelated pool: %s", model)
 				}
 			})
 		}

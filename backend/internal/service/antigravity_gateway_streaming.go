@@ -179,7 +179,23 @@ func inspectGeminiStreamFrame(parsed map[string]any) (hasVisible bool, promptBlo
 	return hasVisible, promptBlocked, finishReason
 }
 
-func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context, resp *http.Response, startTime time.Time) (*antigravityStreamResult, error) {
+func firstThoughtSignatureScope(scopes []thoughtSignatureScope) thoughtSignatureScope {
+	if len(scopes) > 0 {
+		return scopes[0]
+	}
+	return thoughtSignatureScope{}
+}
+
+func requestContextFromGin(c *gin.Context) context.Context {
+	if c != nil && c.Request != nil {
+		return c.Request.Context()
+	}
+	return context.Background()
+}
+
+func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context, resp *http.Response, startTime time.Time, tsigScope ...thoughtSignatureScope) (*antigravityStreamResult, error) {
+	scope := firstThoughtSignatureScope(tsigScope)
+	reqCtx := requestContextFromGin(c)
 	if upstreamResponseModelObserverFromContext(c) == nil {
 		beginUpstreamResponseModelObservation(c)
 	}
@@ -413,6 +429,9 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 				frameFinish := ""
 				var parsed map[string]any
 				if json.Unmarshal(inner, &parsed) == nil {
+					if scope.accountID > 0 {
+						s.captureGeminiResponseThoughtSignatures(reqCtx, scope, parsed)
+					}
 					// Check for MALFORMED_FUNCTION_CALL
 					if candidates, ok := parsed["candidates"].([]any); ok && len(candidates) > 0 {
 						if cand, ok := candidates[0].(map[string]any); ok {
@@ -500,7 +519,9 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 
 // handleGeminiStreamToNonStreaming 读取上游流式响应，合并为非流式响应返回给客户端
 // Gemini 流式响应是增量的，需要累积所有 chunk 的内容
-func (s *AntigravityGatewayService) handleGeminiStreamToNonStreaming(c *gin.Context, resp *http.Response, startTime time.Time) (*antigravityStreamResult, error) {
+func (s *AntigravityGatewayService) handleGeminiStreamToNonStreaming(c *gin.Context, resp *http.Response, startTime time.Time, tsigScope ...thoughtSignatureScope) (*antigravityStreamResult, error) {
+	scope := firstThoughtSignatureScope(tsigScope)
+	reqCtx := requestContextFromGin(c)
 	if upstreamResponseModelObserverFromContext(c) == nil {
 		beginUpstreamResponseModelObservation(c)
 	}
@@ -615,6 +636,9 @@ func (s *AntigravityGatewayService) handleGeminiStreamToNonStreaming(c *gin.Cont
 			var parsed map[string]any
 			if err := json.Unmarshal(inner, &parsed); err != nil {
 				continue
+			}
+			if scope.accountID > 0 {
+				s.captureGeminiResponseThoughtSignatures(reqCtx, scope, parsed)
 			}
 
 			// 记录首 token 时间
@@ -939,7 +963,9 @@ func (s *AntigravityGatewayService) writeGoogleError(c *gin.Context, status int,
 
 // collectClaudeStreamResponse 收集上游流式响应，转换为 Claude 非流式格式返回
 // 用于处理客户端非流式请求但上游只支持流式的情况
-func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string) ([]byte, *antigravityStreamResult, error) {
+func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string, tsigScope ...thoughtSignatureScope) ([]byte, *antigravityStreamResult, error) {
+	scope := firstThoughtSignatureScope(tsigScope)
+	reqCtx := requestContextFromGin(c)
 	if upstreamResponseModelObserverFromContext(c) == nil {
 		beginUpstreamResponseModelObservation(c)
 	}
@@ -1052,6 +1078,9 @@ func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, 
 			if err := json.Unmarshal(inner, &parsed); err != nil {
 				continue
 			}
+			if scope.accountID > 0 {
+				s.captureGeminiResponseThoughtSignatures(reqCtx, scope, parsed)
+			}
 
 			// 最后的错误帧可能没有 parts，必须在聚合选择前保留失败原因。
 			if extractGeminiFinishReason(parsed) == "MALFORMED_FUNCTION_CALL" {
@@ -1143,8 +1172,8 @@ returnResponse:
 
 // handleClaudeStreamToNonStreaming 收集上游流式响应，转换为 Claude 非流式格式返回
 // 用于处理客户端非流式请求但上游只支持流式的情况
-func (s *AntigravityGatewayService) handleClaudeStreamToNonStreaming(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string) (*antigravityStreamResult, error) {
-	claudeResp, streamRes, err := s.collectClaudeStreamResponse(c, resp, startTime, originalModel)
+func (s *AntigravityGatewayService) handleClaudeStreamToNonStreaming(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string, tsigScope ...thoughtSignatureScope) (*antigravityStreamResult, error) {
+	claudeResp, streamRes, err := s.collectClaudeStreamResponse(c, resp, startTime, originalModel, tsigScope...)
 	if err != nil {
 		var failoverErr *UpstreamFailoverError
 		if errors.As(err, &failoverErr) {
@@ -1172,16 +1201,28 @@ func (s *AntigravityGatewayService) handleClaudeStreamToNonStreaming(c *gin.Cont
 }
 
 // handleClaudeStreamingResponse 处理 Claude 流式响应（Gemini SSE → Claude SSE 转换）
-func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string) (*antigravityStreamResult, error) {
-	return streamGeminiSSEAsClaude(c, resp, startTime, originalModel, s.settingService.cfg, func(line string) {
+func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string, tsigScope ...thoughtSignatureScope) (*antigravityStreamResult, error) {
+	scope := firstThoughtSignatureScope(tsigScope)
+	reqCtx := requestContextFromGin(c)
+	var onSigCaptured func(toolID, sig string)
+	if s != nil && s.thoughtSignatureCache != nil && scope.accountID > 0 {
+		onSigCaptured = func(toolID, sig string) {
+			s.cacheThoughtSignatureAsync(reqCtx, scope.groupID, scope.accountID, toolID, scope.sessionHash, sig)
+		}
+	}
+	return streamGeminiSSEAsClaudeWithSignatureHook(c, resp, startTime, originalModel, s.settingService.cfg, func(line string) {
 		s.observeAntigravityGeminiSSELine(c, line)
-	}, antigravity.ResponseTransformOptions{})
+	}, antigravity.ResponseTransformOptions{}, onSigCaptured)
 }
 
 // streamGeminiSSEAsClaude 把上游 Gemini SSE 转换为 Claude SSE 写给客户端。
 // 每读到一行上游 SSE 先交给 observeLine，由调用方记录它需要的上游信息。
 // opts 与非流式 antigravity.TransformGeminiToClaudeWithOptions 的选项含义相同；零值不改变输出。
 func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string, cfg *config.Config, observeLine func(line string), opts antigravity.ResponseTransformOptions) (*antigravityStreamResult, error) {
+	return streamGeminiSSEAsClaudeWithSignatureHook(c, resp, startTime, originalModel, cfg, observeLine, opts, nil)
+}
+
+func streamGeminiSSEAsClaudeWithSignatureHook(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string, cfg *config.Config, observeLine func(line string), opts antigravity.ResponseTransformOptions, onSignatureCaptured func(toolID, sig string)) (*antigravityStreamResult, error) {
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
 		return nil, errors.New("streaming not supported")
@@ -1190,6 +1231,9 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 	processor := antigravity.NewStreamingProcessor(originalModel)
 	processor.SetThinkingSignaturePrefix(opts.ThinkingSignaturePrefix)
 	processor.SetDropTextSignatures(opts.DropTextSignatures)
+	if onSignatureCaptured != nil {
+		processor.SetOnSignatureCaptured(onSignatureCaptured)
+	}
 	var firstTokenMs *int
 	// 使用 Scanner 并限制单行大小，避免 ReadString 无上限导致 OOM
 	scanner := bufio.NewScanner(resp.Body)

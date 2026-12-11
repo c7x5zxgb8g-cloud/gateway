@@ -31,8 +31,9 @@ func isBareAntigravity429(statusCode int, headers http.Header, body []byte) bool
 }
 
 // antigravity429RetryAt uses an explicit Retry-After and a later reset from
-// the response body when present. A response without a usable header follows
-// the existing body-only retry rules.
+// the response body when present (max(header, body)). A response without a
+// usable Retry-After header returns zero so callers can distinguish explicit
+// header-driven retries from body-only retry rules.
 func antigravity429RetryAt(statusCode int, headers http.Header, body []byte) time.Time {
 	if statusCode != http.StatusTooManyRequests {
 		return time.Time{}
@@ -42,16 +43,22 @@ func antigravity429RetryAt(statusCode int, headers http.Header, body []byte) tim
 	if retryAt == nil || !retryAt.After(now) {
 		return time.Time{}
 	}
+	best := *retryAt
 	if bodyReset := ParseGeminiRateLimitResetTime(body); bodyReset != nil {
-		if bodyDeadline := time.Unix(*bodyReset, 0); bodyDeadline.After(*retryAt) {
-			return bodyDeadline
+		if bodyDeadline := time.Unix(*bodyReset, 0); bodyDeadline.After(best) {
+			best = bodyDeadline
+		}
+	}
+	if bodyDelay := parseAntigravityBodyResetDelay(body, now); bodyDelay > 0 {
+		if bodyDeadline := now.Add(bodyDelay); bodyDeadline.After(best) {
+			best = bodyDeadline
 		}
 	}
 	// Model cooldowns are stored at second precision. Preserve the full delay.
-	if retryAt.Nanosecond() != 0 {
-		return retryAt.Truncate(time.Second).Add(time.Second)
+	if best.Nanosecond() != 0 {
+		return best.Truncate(time.Second).Add(time.Second)
 	}
-	return *retryAt
+	return best
 }
 
 // claimBare429Cooldown reports whether this request may cool accountID for a

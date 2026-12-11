@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -144,6 +145,15 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 		injectedBody = wiredBody
 	}
 
+	// PR-4: 分布式 ThoughtSignature 预检查（单次 Pipeline 批量回填本账号真实签名；非粘性请求预净化跨账号脏签名）
+	tsigGroupID, tsigSessionHash := resolveThoughtSignatureScope(ctx, c, forwardOpts.groupID, forwardOpts.sessionHash, nil)
+	tsigScope := thoughtSignatureScope{
+		groupID:     tsigGroupID,
+		accountID:   account.ID,
+		sessionHash: tsigSessionHash,
+	}
+	injectedBody = s.preflightGeminiThoughtSignatures(ctx, injectedBody, tsigScope, isStickySession)
+
 	// Antigravity v1internal rejects built-in + functionDeclarations mixes (#6464).
 	if reconciled, err := enableMixedGeminiToolInvocations(injectedBody); err == nil {
 		injectedBody = reconciled
@@ -184,6 +194,10 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 		// 检查是否是账号切换信号，转换为 UpstreamFailoverError 让 Handler 切换账号
 		if switchErr, ok := IsAntigravityAccountSwitchError(err); ok {
 			return nil, switchErr.failoverError()
+		}
+		var failoverErr *UpstreamFailoverError
+		if errors.As(err, &failoverErr) {
+			return nil, failoverErr
 		}
 		// 区分客户端取消和真正的上游失败，返回更准确的错误消息
 		if c.Request.Context().Err() != nil {
@@ -412,7 +426,7 @@ handleSuccess:
 
 	if stream {
 		// 客户端要求流式，直接透传
-		streamRes, err := s.handleGeminiStreamingResponse(c, resp, startTime)
+		streamRes, err := s.handleGeminiStreamingResponse(c, resp, startTime, tsigScope)
 		if err != nil {
 			if IsAntigravityCompatCommittedNoContent(err) {
 				s.clearStickySession(context.WithoutCancel(ctx), forwardOpts.groupID, forwardOpts.sessionHash)
@@ -425,7 +439,7 @@ handleSuccess:
 		clientDisconnect = streamRes.clientDisconnect
 	} else {
 		// 客户端要求非流式，收集流式响应后返回
-		streamRes, err := s.handleGeminiStreamToNonStreaming(c, resp, startTime)
+		streamRes, err := s.handleGeminiStreamToNonStreaming(c, resp, startTime, tsigScope)
 		if err != nil {
 			logger.LegacyPrintf("service.antigravity_gateway", "%s status=stream_collect_error error=%v", prefix, err)
 			return nil, err

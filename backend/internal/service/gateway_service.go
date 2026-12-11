@@ -898,8 +898,9 @@ type GatewayService struct {
 	deferredService       *DeferredService
 	concurrencyService    *ConcurrencyService
 	claudeTokenProvider   *ClaudeTokenProvider
-	sessionLimitCache     SessionLimitCache // 会话数量限制缓存（仅 Anthropic OAuth/SetupToken）
-	rpmCache              RPMCache          // RPM 计数缓存（仅 Anthropic OAuth/SetupToken）
+	sessionLimitCache     SessionLimitCache  // 会话数量限制缓存（仅 Anthropic OAuth/SetupToken）
+	rpmCache              RPMCache           // RPM 计数缓存（仅 Anthropic OAuth/SetupToken）
+	modelCooldownCache    ModelCooldownCache // 独立模型/家族桶冷却缓存（Antigravity 调度过滤）
 	userGroupRateResolver *userGroupRateResolver
 	userGroupRateCache    *gocache.Cache
 	userGroupRateSF       singleflight.Group
@@ -1005,6 +1006,14 @@ func NewGatewayService(
 		svc.initDebugGatewayBodyFile(path)
 	}
 	return svc
+}
+
+// SetModelCooldownCache 注入独立模型冷却缓存（nil-safe，供 Wire 注入使用）
+func (s *GatewayService) SetModelCooldownCache(cache ModelCooldownCache) {
+	if s == nil {
+		return
+	}
+	s.modelCooldownCache = cache
 }
 
 // GenerateSessionHash 从预解析请求计算粘性会话 hash

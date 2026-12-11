@@ -34,6 +34,10 @@ type StreamingProcessor struct {
 	webSearchQueries  []string
 	groundingChunks   []GeminiGroundingChunk
 	usageMapHook      UsageMapHook
+	// OnSignatureCaptured is an optional callback invoked whenever an upstream Gemini
+	// part carries a non-empty thoughtSignature. For functionCall parts, toolID is the
+	// emitted tool_use ID; for thinking/session parts, toolID is "".
+	OnSignatureCaptured func(toolID, sig string)
 	// thinkingSignaturePrefix 加在 thinking 块签名前；tool_use 的签名不加。
 	thinkingSignaturePrefix string
 	// dropTextSignatures 见 ResponseTransformOptions.DropTextSignatures。
@@ -78,6 +82,23 @@ func (p *StreamingProcessor) SetDropTextSignatures(drop bool) {
 // SetUsageMapHook sets an optional hook that modifies usage maps before they are emitted.
 func (p *StreamingProcessor) SetUsageMapHook(fn UsageMapHook) {
 	p.usageMapHook = fn
+}
+
+// SetOnSignatureCaptured sets an optional callback invoked whenever a stream part
+// carries a non-empty thoughtSignature (with toolID for functionCall parts, or "" otherwise).
+func (p *StreamingProcessor) SetOnSignatureCaptured(fn func(toolID, sig string)) {
+	p.OnSignatureCaptured = fn
+}
+
+func (p *StreamingProcessor) notifySignatureCaptured(toolID, sig string) {
+	if p.OnSignatureCaptured == nil {
+		return
+	}
+	sig = strings.TrimSpace(sig)
+	if sig == "" {
+		return
+	}
+	p.OnSignatureCaptured(toolID, sig)
 }
 
 func usageToMap(u ClaudeUsage) map[string]any {
@@ -302,6 +323,12 @@ func (p *StreamingProcessor) processPart(part *GeminiPart) []byte {
 		return result.Bytes()
 	}
 
+	// Capture non-functionCall thoughtSignature (thinking, text, or signature-only part)
+	// before dropTextSignatures clears it for SSE emission.
+	if signature != "" {
+		p.notifySignatureCaptured("", signature)
+	}
+
 	// 2. Text 处理
 	if part.Text != "" || part.Thought {
 		if part.Thought {
@@ -432,6 +459,10 @@ func (p *StreamingProcessor) processFunctionCall(fc *GeminiFunctionCall, signatu
 	toolID := fc.ID
 	if toolID == "" {
 		toolID = fmt.Sprintf("%s-%s", fc.Name, generateRandomID())
+	}
+
+	if signature != "" {
+		p.notifySignatureCaptured(toolID, signature)
 	}
 
 	toolUse := map[string]any{

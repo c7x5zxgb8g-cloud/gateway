@@ -40,9 +40,9 @@ const (
 	antigravityDefaultRateLimitDuration = 30 * time.Second // 默认限流时间（无 retryDelay 时使用）
 
 	// MODEL_CAPACITY_EXHAUSTED 专用重试参数
-	// 模型容量不足时，所有账号共享同一容量池，切换账号无意义
-	// 使用固定 1s 间隔重试，最多重试 60 次
-	antigravityModelCapacityRetryMaxAttempts = 60
+	// 多账号池下同账号最多原地重试 2 次（~2s）后切换账号，避免 60s 长挂起；
+	// 单账号模式由 isSingleAccountRetry 保留独立原地重试策略。
+	antigravityModelCapacityRetryMaxAttempts = 2
 	antigravityModelCapacityRetryWait        = 1 * time.Second
 
 	// Google RPC 状态和类型常量
@@ -66,8 +66,11 @@ const (
 	// 超过此上限将不再重试，直接返回 503
 	antigravitySingleAccountSmartRetryTotalMaxWait = 30 * time.Second
 
-	// MODEL_CAPACITY_EXHAUSTED 全局去重：重试全部失败后的 cooldown 时间
-	antigravityModelCapacityCooldown = 10 * time.Second
+	// MODEL_CAPACITY_EXHAUSTED 全局去重：重试全部失败后的 cooldown 时间（与分布式 ag:cap_exhausted:{model} 一致）
+	antigravityModelCapacityCooldown = DefaultModelCapacityExhaustedTTL
+
+	// antigravityOverloaded529Cooldown 上游 529 过载时的模型级短冷却时长（不写账号级冷却）
+	antigravityOverloaded529Cooldown = 8 * time.Second
 
 	// antigravityTestConnThrottleTTL 手动连通性测试的同账号冷却窗口（仅限人工触发，禁止高频探测 Google）
 	antigravityTestConnThrottleTTL = 5 * time.Minute
@@ -173,12 +176,39 @@ type AntigravityGatewayService struct {
 	settingService       *SettingService
 	cache                GatewayCache // 用于模型级限流时清除粘性会话绑定
 	schedulerSnapshot    *SchedulerSnapshotService
-	internal500Cache     Internal500CounterCache // INTERNAL 500 渐进惩罚计数器
-	tlsFPProfileService  *TLSFingerprintProfileService
-	responseHeaderFilter *responseheaders.CompiledHeaderFilter
-	testConnThrottleMu   sync.Mutex
-	testConnLastAt       map[int64]time.Time
-	nowFunc              func() time.Time
+	internal500Cache      Internal500CounterCache // INTERNAL 500 渐进惩罚计数器
+	modelCooldownCache    ModelCooldownCache      // 独立模型/家族桶冷却缓存（不写 sched:meta:*）
+	thoughtSignatureCache ThoughtSignatureCache   // 分布式 ThoughtSignature 缓存（按 groupID+accountID 隔离）
+	accountFSMService     *AccountFSMService      // 账号 6 态生命周期状态机（被动观测信号）
+	tlsFPProfileService   *TLSFingerprintProfileService
+	responseHeaderFilter  *responseheaders.CompiledHeaderFilter
+	testConnThrottleMu    sync.Mutex
+	testConnLastAt        map[int64]time.Time
+	nowFunc               func() time.Time
+}
+
+// SetModelCooldownCache 注入独立的分布式模型冷却缓存（nil-safe，供 Wire 注入使用）
+func (s *AntigravityGatewayService) SetModelCooldownCache(cache ModelCooldownCache) {
+	if s == nil {
+		return
+	}
+	s.modelCooldownCache = cache
+}
+
+// SetThoughtSignatureCache 注入分布式 ThoughtSignature 缓存（nil-safe，供 Wire 注入使用）
+func (s *AntigravityGatewayService) SetThoughtSignatureCache(cache ThoughtSignatureCache) {
+	if s == nil {
+		return
+	}
+	s.thoughtSignatureCache = cache
+}
+
+// SetAccountFSMService 注入账号生命周期状态机服务（nil-safe，供 Wire 注入使用）
+func (s *AntigravityGatewayService) SetAccountFSMService(fsm *AccountFSMService) {
+	if s == nil {
+		return
+	}
+	s.accountFSMService = fsm
 }
 
 // SetTLSFingerprintProfileService 注入 TLS 指纹模板服务（用于 DoWithTLS 账号级指纹解析）

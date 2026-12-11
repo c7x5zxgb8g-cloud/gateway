@@ -123,12 +123,12 @@ func TestIsModelRateLimited(t *testing.T) {
 			expected:       true,
 		},
 		{
-			name: "antigravity platform - gemini family rate limit blocks mapped preview",
+			name: "antigravity platform - gemini pro family rate limit blocks mapped preview",
 			account: &Account{
 				Platform: PlatformAntigravity,
 				Extra: map[string]any{
 					modelRateLimitsKey: map[string]any{
-						antigravityGeminiModelRateLimitKey: map[string]any{
+						AntigravityBucketGeminiPro: map[string]any{
 							"rate_limit_reset_at": future,
 						},
 					},
@@ -138,12 +138,12 @@ func TestIsModelRateLimited(t *testing.T) {
 			expected:       true,
 		},
 		{
-			name: "antigravity platform - gemini family rate limit does not block claude",
+			name: "antigravity platform - gemini pro family rate limit does not block claude",
 			account: &Account{
 				Platform: PlatformAntigravity,
 				Extra: map[string]any{
 					modelRateLimitsKey: map[string]any{
-						antigravityGeminiModelRateLimitKey: map[string]any{
+						AntigravityBucketGeminiPro: map[string]any{
 							"rate_limit_reset_at": future,
 						},
 					},
@@ -261,7 +261,10 @@ func TestIsModelRateLimited_AntigravityImageDoesNotInheritGeminiFamilyLimit(t *t
 		Platform: PlatformAntigravity,
 		Extra: map[string]any{
 			modelRateLimitsKey: map[string]any{
-				antigravityGeminiModelRateLimitKey: map[string]any{
+				AntigravityBucketGeminiFlash: map[string]any{
+					"rate_limit_reset_at": future,
+				},
+				AntigravityBucketGeminiPro: map[string]any{
 					"rate_limit_reset_at": future,
 				},
 			},
@@ -274,7 +277,7 @@ func TestIsModelRateLimited_AntigravityImageDoesNotInheritGeminiFamilyLimit(t *t
 	require.True(t, account.isModelRateLimitedWithContext(context.Background(), "gemini-3-flash"))
 	rawLimits, ok := account.Extra[modelRateLimitsKey].(map[string]any)
 	require.True(t, ok)
-	rawLimits["gemini-3.1-flash-image"] = map[string]any{
+	rawLimits[AntigravityBucketGeminiImage] = map[string]any{
 		"rate_limit_reset_at": future,
 	}
 	require.True(t, account.isModelRateLimitedWithContext(context.Background(), "gemini-3-pro-image-preview"))
@@ -410,12 +413,12 @@ func TestGetModelRateLimitRemainingTime(t *testing.T) {
 			maxExpected:    6 * time.Minute,
 		},
 		{
-			name: "antigravity platform - gemini family rate limit remaining",
+			name: "antigravity platform - gemini pro family rate limit remaining",
 			account: &Account{
 				Platform: PlatformAntigravity,
 				Extra: map[string]any{
 					modelRateLimitsKey: map[string]any{
-						antigravityGeminiModelRateLimitKey: map[string]any{
+						AntigravityBucketGeminiPro: map[string]any{
 							"rate_limit_reset_at": future10m,
 						},
 					},
@@ -426,12 +429,12 @@ func TestGetModelRateLimitRemainingTime(t *testing.T) {
 			maxExpected:    11 * time.Minute,
 		},
 		{
-			name: "antigravity platform - gemini family remaining ignored for claude",
+			name: "antigravity platform - gemini pro family remaining ignored for claude",
 			account: &Account{
 				Platform: PlatformAntigravity,
 				Extra: map[string]any{
 					modelRateLimitsKey: map[string]any{
-						antigravityGeminiModelRateLimitKey: map[string]any{
+						AntigravityBucketGeminiPro: map[string]any{
 							"rate_limit_reset_at": future10m,
 						},
 					},
