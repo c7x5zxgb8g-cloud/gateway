@@ -1745,10 +1745,6 @@ func init() {
 	proxyDescUsername := proxyFields[4].Descriptor()
 	// proxy.UsernameValidator is a validator for the "username" field. It is called by the builders before save.
 	proxy.UsernameValidator = proxyDescUsername.Validators[0].(func(string) error)
-	// proxyDescPassword is the schema descriptor for password field.
-	proxyDescPassword := proxyFields[5].Descriptor()
-	// proxy.PasswordValidator is a validator for the "password" field. It is called by the builders before save.
-	proxy.PasswordValidator = proxyDescPassword.Validators[0].(func(string) error)
 	// proxyDescStatus is the schema descriptor for status field.
 	proxyDescStatus := proxyFields[6].Descriptor()
 	// proxy.DefaultStatus holds the default value on creation for the status field.

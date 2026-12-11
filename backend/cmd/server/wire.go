@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/crypto"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	"github.com/Wei-Shaw/sub2api/internal/server"
@@ -26,6 +27,8 @@ import (
 
 type Application struct {
 	Server               *http.Server
+	MetricsServer        *server.InternalMetricsServer
+	PoolMetricsCollector *server.PoolMetricsCollector
 	PromptAudit          *securityaudit.PromptService
 	PluginManager        *service.PluginManager
 	AccountFSM           *service.AccountFSMService
@@ -60,7 +63,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		provideCleanup,
 
 		// Application struct
-		wire.Struct(new(Application), "Server", "PromptAudit", "PluginManager", "AccountFSM", "AntigravityQuotaSync", "Cleanup"),
+		wire.Struct(new(Application), "Server", "MetricsServer", "PoolMetricsCollector", "PromptAudit", "PluginManager", "AccountFSM", "AntigravityQuotaSync", "Cleanup"),
 	)
 	return nil, nil
 }
@@ -138,6 +141,8 @@ func provideCleanup(
 	pluginManager *service.PluginManager,
 	modelCooldownCache *repository.ModelCooldownCacheRepo,
 	antigravityQuotaSync *service.AntigravityQuotaSyncService,
+	poolMetricsCollector *server.PoolMetricsCollector,
+	credentialEncryptor *crypto.EnvelopeEncryptor,
 ) func() {
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -434,6 +439,12 @@ func provideCleanup(
 				}
 				return nil
 			}},
+			{"PoolMetricsCollector", func() error {
+				if poolMetricsCollector != nil {
+					poolMetricsCollector.Stop()
+				}
+				return nil
+			}},
 		}
 
 		infraSteps := []cleanupStep{
@@ -448,6 +459,12 @@ func provideCleanup(
 					return nil
 				}
 				return entClient.Close()
+			}},
+			{"CredentialEnvelopeEncryptor", func() error {
+				if credentialEncryptor == nil {
+					return nil
+				}
+				return credentialEncryptor.Close()
 			}},
 		}
 

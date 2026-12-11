@@ -23,6 +23,9 @@ import (
 
 // ProviderSet 提供服务器层的依赖
 var ProviderSet = wire.NewSet(
+	ProvidePoolMetrics,
+	ProvidePoolMetricsCollector,
+	ProvideInternalMetricsServer,
 	ProvideRouter,
 	ProvideHTTPServer,
 )

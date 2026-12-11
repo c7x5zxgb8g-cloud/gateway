@@ -1,6 +1,8 @@
 package config
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"os"
@@ -2878,4 +2880,158 @@ func TestLoadSimpleModeAutoCreateDefaultGroups(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoadCredentialEncryptionAndMetricsDefaults(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+
+	require.False(t, cfg.Security.CredentialEncryption.Enabled)
+	require.Equal(t, "env", cfg.Security.CredentialEncryption.Provider)
+	require.Equal(t, 300, cfg.Security.CredentialEncryption.DEKCacheTTLSeconds)
+	require.Equal(t, 4096, cfg.Security.CredentialEncryption.DEKCacheMaxEntries)
+	require.False(t, cfg.Security.CredentialEncryption.RejectPlaintextOnRead)
+
+	require.True(t, cfg.Metrics.Enabled)
+	require.Equal(t, "", cfg.Metrics.ListenAddr)
+	require.Equal(t, "", cfg.Metrics.Token)
+}
+
+func TestLoadMetricsConfigFromEnv(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("METRICS_ENABLED", "true")
+	t.Setenv("METRICS_LISTEN_ADDR", "127.0.0.1:9090")
+	t.Setenv("METRICS_TOKEN", "scrape-secret-token")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.True(t, cfg.Metrics.Enabled)
+	require.Equal(t, "127.0.0.1:9090", cfg.Metrics.ListenAddr)
+	require.Equal(t, "scrape-secret-token", cfg.Metrics.Token)
+}
+
+func TestCredentialEncryptionValidationFailClosedAndTotpIsolation(t *testing.T) {
+	totpKeyHex := strings.Repeat("a1", 32)
+	totpKeyBytes, err := hex.DecodeString(totpKeyHex)
+	require.NoError(t, err)
+	totpKeyB64 := base64.StdEncoding.EncodeToString(totpKeyBytes)
+
+	validKeyHex1 := strings.Repeat("b2", 32)
+	validKeyBytes2, err := hex.DecodeString(strings.Repeat("c3", 32))
+	require.NoError(t, err)
+	validKeyB64_2 := base64.StdEncoding.EncodeToString(validKeyBytes2)
+
+	t.Run("rejects enabled with empty KEK", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ENABLED", "true")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ACTIVE_KEY_ID", "k1")
+		_, err := Load()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "requires at least one 32-byte KEK")
+	})
+
+	t.Run("rejects enabled with empty active_key_id", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ENABLED", "true")
+		_, err := Load()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "active_key_id")
+	})
+
+	t.Run("rejects KEK identical to totp.encryption_key hex", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("TOTP_ENCRYPTION_KEY", totpKeyHex)
+		t.Setenv("CRED_KEK_ENV", totpKeyHex)
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ENABLED", "true")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ACTIVE_KEY_ID", "k1")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_KEY_ENV", "CRED_KEK_ENV")
+		_, err := Load()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "must not reuse totp.encryption_key")
+	})
+
+	t.Run("rejects KEK with same bytes as totp.encryption_key encoded in base64", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("TOTP_ENCRYPTION_KEY", totpKeyHex)
+		t.Setenv("CRED_KEK_ENV", totpKeyB64)
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ENABLED", "true")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ACTIVE_KEY_ID", "k1")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_KEY_ENV", "CRED_KEK_ENV")
+		_, err := Load()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "must not reuse totp.encryption_key")
+	})
+
+	t.Run("rejects invalid DEK cache TTL out of 60..600 range", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("CRED_KEK_ENV", validKeyHex1)
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ENABLED", "true")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ACTIVE_KEY_ID", "k1")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_KEY_ENV", "CRED_KEK_ENV")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_DEK_CACHE_TTL_SECONDS", "30")
+		_, err := Load()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "dek_cache_ttl_seconds")
+	})
+
+	t.Run("rejects invalid provider", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ENABLED", "true")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_PROVIDER", "bogus")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ACTIVE_KEY_ID", "k1")
+		_, err := Load()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "provider")
+	})
+
+	t.Run("loads multi-key keyring from key_env and resolves 32-byte keys", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("TOTP_ENCRYPTION_KEY", totpKeyHex)
+		t.Setenv("CRED_KEKS_MULTI", "k1="+validKeyHex1+",k2="+validKeyB64_2)
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ENABLED", "true")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ACTIVE_KEY_ID", "k2")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_KEY_ENV", "CRED_KEKS_MULTI")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_REJECT_PLAINTEXT_ON_READ", "true")
+
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.True(t, cfg.Security.CredentialEncryption.Enabled)
+		require.True(t, cfg.Security.CredentialEncryption.RejectPlaintextOnRead)
+
+		keys, err := cfg.Security.CredentialEncryption.ResolveLocalKeys()
+		require.NoError(t, err)
+		require.Len(t, keys, 2)
+		require.Len(t, keys["k1"], 32)
+		require.Len(t, keys["k2"], 32)
+	})
+
+	t.Run("loads JSON keyring from key_file", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		keyPath := filepath.Join(t.TempDir(), "keks.json")
+		require.NoError(t, os.WriteFile(keyPath, []byte(`{"k1":"`+validKeyHex1+`","k2":"`+validKeyB64_2+`"}`), 0o600))
+
+		t.Setenv("TOTP_ENCRYPTION_KEY", totpKeyHex)
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ENABLED", "true")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_PROVIDER", "file")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ACTIVE_KEY_ID", "k1")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_KEY_FILE", keyPath)
+
+		cfg, err := Load()
+		require.NoError(t, err)
+		keys, err := cfg.Security.CredentialEncryption.ResolveLocalKeys()
+		require.NoError(t, err)
+		require.Len(t, keys, 2)
+	})
+
+	t.Run("accepts external KMS provider with active_key_id", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ENABLED", "true")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_PROVIDER", "aws_kms")
+		t.Setenv("SECURITY_CREDENTIAL_ENCRYPTION_ACTIVE_KEY_ID", "arn:aws:kms:us-east-1:123456789012:key/test")
+
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, "aws_kms", cfg.Security.CredentialEncryption.Provider)
+	})
 }

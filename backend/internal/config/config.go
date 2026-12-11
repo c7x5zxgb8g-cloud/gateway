@@ -3,7 +3,9 @@ package config
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"math"
@@ -16,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/crypto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/sysutil"
 	"github.com/spf13/viper"
 	"golang.org/x/net/http/httpguts"
@@ -70,6 +73,7 @@ const DefaultModelsListReadMaxBytes int64 = 8 * 1024 * 1024
 
 type Config struct {
 	Server                  ServerConfig                  `mapstructure:"server"`
+	Metrics                 MetricsConfig                 `mapstructure:"metrics"`
 	Log                     LogConfig                     `mapstructure:"log"`
 	CORS                    CORSConfig                    `mapstructure:"cors"`
 	MCP                     MCPConfig                     `mapstructure:"mcp"`
@@ -812,12 +816,257 @@ type ForwardedClientIPSettings struct {
 	Headers          []string
 }
 
+// MetricsConfig configures the Prometheus /metrics endpoint.
+type MetricsConfig struct {
+	Enabled    bool   `mapstructure:"enabled" json:"enabled" yaml:"enabled"`
+	ListenAddr string `mapstructure:"listen_addr" json:"listen_addr" yaml:"listen_addr"`
+	Token      string `mapstructure:"token" json:"token" yaml:"token"`
+}
+
+// CredentialEncryptionConfig configures envelope encryption (AES-256-GCM + DEK/KEK)
+// for persisted account credentials and proxy passwords.
+// It is strictly isolated from TotpConfig.EncryptionKey.
+type CredentialEncryptionConfig struct {
+	Enabled               bool              `mapstructure:"enabled" json:"enabled" yaml:"enabled"`
+	Provider              string            `mapstructure:"provider" json:"provider" yaml:"provider"` // "env" | "file" | "aws_kms" | "gcp_kms" | "vault"
+	ActiveKeyID           string            `mapstructure:"active_key_id" json:"active_key_id" yaml:"active_key_id"`
+	Keys                  map[string]string `mapstructure:"keys" json:"keys" yaml:"keys"`
+	KeyEnv                string            `mapstructure:"key_env" json:"key_env" yaml:"key_env"`
+	KeyFile               string            `mapstructure:"key_file" json:"key_file" yaml:"key_file"`
+	DEKCacheTTLSeconds    int               `mapstructure:"dek_cache_ttl_seconds" json:"dek_cache_ttl_seconds" yaml:"dek_cache_ttl_seconds"`
+	DEKCacheMaxEntries    int               `mapstructure:"dek_cache_max_entries" json:"dek_cache_max_entries" yaml:"dek_cache_max_entries"`
+	RejectPlaintextOnRead bool              `mapstructure:"reject_plaintext_on_read" json:"reject_plaintext_on_read" yaml:"reject_plaintext_on_read"`
+}
+
+// ResolveLocalKeys loads and decodes all local 32-byte KEKs configured via
+// Keys, KeyEnv, and KeyFile. Callers should zero the returned byte slices after
+// handing them to crypto.NewLocalKEKProvider.
+func (c *CredentialEncryptionConfig) ResolveLocalKeys() (map[string][]byte, error) {
+	rawMap, err := c.collectEncodedLocalKeys()
+	if err != nil {
+		return nil, err
+	}
+	resolved := make(map[string][]byte, len(rawMap))
+	for id, raw := range rawMap {
+		decoded, decErr := crypto.DecodeKEK(raw)
+		if decErr != nil {
+			for k, v := range resolved {
+				clear(v)
+				delete(resolved, k)
+			}
+			return nil, fmt.Errorf("security.credential_encryption key %q: %w", id, decErr)
+		}
+		resolved[id] = decoded
+	}
+	return resolved, nil
+}
+
+func (c *CredentialEncryptionConfig) collectEncodedLocalKeys() (map[string]string, error) {
+	activeID := strings.TrimSpace(c.ActiveKeyID)
+	out := make(map[string]string, len(c.Keys))
+	for id, val := range c.Keys {
+		kID := strings.TrimSpace(id)
+		if kID == "" {
+			return nil, fmt.Errorf("security.credential_encryption.keys contains an empty key ID")
+		}
+		out[kID] = strings.TrimSpace(val)
+	}
+	if envName := strings.TrimSpace(c.KeyEnv); envName != "" {
+		if raw := strings.TrimSpace(os.Getenv(envName)); raw != "" {
+			parsed, err := parseCredentialKeyEntries(raw, activeID, false)
+			if err != nil {
+				return nil, fmt.Errorf("security.credential_encryption.key_env (%s): %w", envName, err)
+			}
+			for id, val := range parsed {
+				out[id] = val
+			}
+		}
+	}
+	if filePath := strings.TrimSpace(c.KeyFile); filePath != "" {
+		content, err := os.ReadFile(filePath)
+		if err != nil {
+			return nil, fmt.Errorf("security.credential_encryption.key_file %q: %w", filePath, err)
+		}
+		parsed, err := parseCredentialKeyEntries(string(content), activeID, true)
+		if err != nil {
+			return nil, fmt.Errorf("security.credential_encryption.key_file %q: %w", filePath, err)
+		}
+		for id, val := range parsed {
+			out[id] = val
+		}
+	}
+	return out, nil
+}
+
+func parseCredentialKeyEntries(raw string, defaultKeyID string, allowJSON bool) (map[string]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if allowJSON && strings.HasPrefix(trimmed, "{") {
+		var m map[string]string
+		if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+			return nil, fmt.Errorf("invalid JSON key map: %w", err)
+		}
+		out := make(map[string]string, len(m))
+		for id, val := range m {
+			kID := strings.TrimSpace(id)
+			if kID == "" {
+				return nil, fmt.Errorf("empty key ID in JSON key map")
+			}
+			out[kID] = strings.TrimSpace(val)
+		}
+		return out, nil
+	}
+	if decoded, err := crypto.DecodeKEK(trimmed); err == nil {
+		clear(decoded)
+		if defaultKeyID == "" {
+			return nil, fmt.Errorf("active_key_id is required when loading a single raw KEK")
+		}
+		return map[string]string{defaultKeyID: trimmed}, nil
+	}
+	out := make(map[string]string)
+	for _, line := range strings.Split(trimmed, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		for _, part := range strings.Split(line, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			id, val, ok := strings.Cut(part, "=")
+			id = strings.TrimSpace(id)
+			val = strings.TrimSpace(val)
+			if !ok || id == "" || val == "" {
+				return nil, fmt.Errorf("invalid key entry (expected raw 32-byte key or key_id=encoded_key pairs)")
+			}
+			out[id] = val
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no valid key entries found")
+	}
+	return out, nil
+}
+
+func credentialKeyMatchesTotp(rawKey string, decodedKey []byte, totpKey string) bool {
+	totpKey = strings.TrimSpace(totpKey)
+	if totpKey == "" {
+		return false
+	}
+	rawTrimmed := strings.TrimSpace(rawKey)
+	if rawTrimmed != "" && len(rawTrimmed) == len(totpKey) &&
+		subtle.ConstantTimeCompare([]byte(rawTrimmed), []byte(totpKey)) == 1 {
+		return true
+	}
+	if len(decodedKey) > 0 {
+		if len(decodedKey) == len(totpKey) &&
+			subtle.ConstantTimeCompare(decodedKey, []byte(totpKey)) == 1 {
+			return true
+		}
+		if totpDecoded, err := crypto.DecodeKEK(totpKey); err == nil {
+			defer clear(totpDecoded)
+			if len(decodedKey) == len(totpDecoded) &&
+				subtle.ConstantTimeCompare(decodedKey, totpDecoded) == 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *CredentialEncryptionConfig) validate(totpEncryptionKey string) error {
+	c.Provider = strings.ToLower(strings.TrimSpace(c.Provider))
+	if c.Provider == "" {
+		c.Provider = crypto.ProviderEnv
+	}
+	c.ActiveKeyID = strings.TrimSpace(c.ActiveKeyID)
+	c.KeyEnv = strings.TrimSpace(c.KeyEnv)
+	c.KeyFile = strings.TrimSpace(c.KeyFile)
+
+	if !c.Enabled {
+		if c.DEKCacheTTLSeconds < 0 {
+			return fmt.Errorf("security.credential_encryption.dek_cache_ttl_seconds must be non-negative")
+		}
+		if c.DEKCacheMaxEntries < 0 {
+			return fmt.Errorf("security.credential_encryption.dek_cache_max_entries must be non-negative")
+		}
+		return nil
+	}
+
+	switch c.Provider {
+	case crypto.ProviderEnv, crypto.ProviderFile, crypto.ProviderAWSKMS, crypto.ProviderGCPKMS, crypto.ProviderVault:
+	default:
+		return fmt.Errorf("security.credential_encryption.provider must be one of: env/file/aws_kms/gcp_kms/vault")
+	}
+	if c.ActiveKeyID == "" || strings.ContainsAny(c.ActiveKeyID, " \t\r\n") {
+		return fmt.Errorf("security.credential_encryption.active_key_id is required and must not contain whitespace when credential encryption is enabled")
+	}
+	if c.DEKCacheTTLSeconds < 60 || c.DEKCacheTTLSeconds > 600 {
+		return fmt.Errorf("security.credential_encryption.dek_cache_ttl_seconds must be between 60 and 600")
+	}
+	if c.DEKCacheMaxEntries <= 0 {
+		return fmt.Errorf("security.credential_encryption.dek_cache_max_entries must be positive")
+	}
+
+	totpKey := strings.TrimSpace(totpEncryptionKey)
+	if totpKey != "" && len(c.ActiveKeyID) == len(totpKey) &&
+		subtle.ConstantTimeCompare([]byte(c.ActiveKeyID), []byte(totpKey)) == 1 {
+		return fmt.Errorf("security.credential_encryption must not reuse totp.encryption_key")
+	}
+
+	switch c.Provider {
+	case crypto.ProviderEnv, crypto.ProviderFile:
+		if c.Provider == crypto.ProviderFile && c.KeyFile == "" && len(c.Keys) == 0 {
+			return fmt.Errorf("security.credential_encryption.key_file is required when provider is file")
+		}
+		rawKeys, err := c.collectEncodedLocalKeys()
+		if err != nil {
+			return err
+		}
+		if len(rawKeys) == 0 {
+			return fmt.Errorf("security.credential_encryption requires at least one 32-byte KEK when enabled")
+		}
+		if _, ok := rawKeys[c.ActiveKeyID]; !ok {
+			return fmt.Errorf("security.credential_encryption active_key_id %q not found in configured keys", c.ActiveKeyID)
+		}
+		for id, rawVal := range rawKeys {
+			if strings.TrimSpace(rawVal) == "" {
+				return fmt.Errorf("security.credential_encryption key %q must not be empty", id)
+			}
+			decoded, decErr := crypto.DecodeKEK(rawVal)
+			if decErr != nil {
+				return fmt.Errorf("security.credential_encryption key %q is invalid: %w", id, decErr)
+			}
+			reused := credentialKeyMatchesTotp(rawVal, decoded, totpKey)
+			clear(decoded)
+			if reused {
+				return fmt.Errorf("security.credential_encryption key %q must not reuse totp.encryption_key", id)
+			}
+		}
+	case crypto.ProviderAWSKMS, crypto.ProviderGCPKMS, crypto.ProviderVault:
+		for id, rawVal := range c.Keys {
+			decoded, _ := crypto.DecodeKEK(rawVal)
+			reused := credentialKeyMatchesTotp(rawVal, decoded, totpKey)
+			clear(decoded)
+			if reused {
+				return fmt.Errorf("security.credential_encryption key %q must not reuse totp.encryption_key", id)
+			}
+		}
+	}
+
+	return nil
+}
+
 type SecurityConfig struct {
-	URLAllowlist    URLAllowlistConfig   `mapstructure:"url_allowlist"`
-	ResponseHeaders ResponseHeaderConfig `mapstructure:"response_headers"`
-	CSP             CSPConfig            `mapstructure:"csp"`
-	ProxyFallback   ProxyFallbackConfig  `mapstructure:"proxy_fallback"`
-	ProxyProbe      ProxyProbeConfig     `mapstructure:"proxy_probe"`
+	URLAllowlist         URLAllowlistConfig         `mapstructure:"url_allowlist"`
+	ResponseHeaders      ResponseHeaderConfig       `mapstructure:"response_headers"`
+	CSP                  CSPConfig                  `mapstructure:"csp"`
+	ProxyFallback        ProxyFallbackConfig        `mapstructure:"proxy_fallback"`
+	ProxyProbe           ProxyProbeConfig           `mapstructure:"proxy_probe"`
+	CredentialEncryption CredentialEncryptionConfig `mapstructure:"credential_encryption" json:"credential_encryption" yaml:"credential_encryption"`
 	// TrustForwardedIPForAPIKeyACL enables legacy raw forwarded-header takeover.
 	// When disabled, server.trusted_proxies is authoritative for all client-IP consumers.
 	TrustForwardedIPForAPIKeyACL  bool                                       `mapstructure:"trust_forwarded_ip_for_api_key_acl"`
@@ -2021,6 +2270,8 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 		cfg.Server.Mode = "debug"
 	}
 	cfg.Server.FrontendURL = strings.TrimSpace(cfg.Server.FrontendURL)
+	cfg.Metrics.ListenAddr = strings.TrimSpace(cfg.Metrics.ListenAddr)
+	cfg.Metrics.Token = strings.TrimSpace(cfg.Metrics.Token)
 	cfg.JWT.Secret = strings.TrimSpace(cfg.JWT.Secret)
 	cfg.LinuxDo.ClientID = strings.TrimSpace(cfg.LinuxDo.ClientID)
 	cfg.LinuxDo.ClientSecret = strings.TrimSpace(cfg.LinuxDo.ClientSecret)
@@ -2192,6 +2443,11 @@ func setDefaults() {
 	viper.SetDefault("server.h2c.max_upload_buffer_per_connection", 2<<20) // 2MB
 	viper.SetDefault("server.h2c.max_upload_buffer_per_stream", 512<<10)   // 512KB
 
+	// Metrics
+	viper.SetDefault("metrics.enabled", true)
+	viper.SetDefault("metrics.listen_addr", "")
+	viper.SetDefault("metrics.token", "")
+
 	// Log
 	viper.SetDefault("log.level", "info")
 	viper.SetDefault("log.format", "console")
@@ -2258,6 +2514,16 @@ func setDefaults() {
 
 	// Security - disable direct fallback on proxy error
 	viper.SetDefault("security.proxy_fallback.allow_direct_on_error", false)
+
+	// Security - credential envelope encryption (strictly independent from totp.encryption_key)
+	viper.SetDefault("security.credential_encryption.enabled", false)
+	viper.SetDefault("security.credential_encryption.provider", crypto.ProviderEnv)
+	viper.SetDefault("security.credential_encryption.active_key_id", "")
+	viper.SetDefault("security.credential_encryption.key_env", "")
+	viper.SetDefault("security.credential_encryption.key_file", "")
+	viper.SetDefault("security.credential_encryption.dek_cache_ttl_seconds", 300)
+	viper.SetDefault("security.credential_encryption.dek_cache_max_entries", 4096)
+	viper.SetDefault("security.credential_encryption.reject_plaintext_on_read", false)
 
 	// Billing
 	viper.SetDefault("billing.circuit_breaker.enabled", true)
@@ -3088,6 +3354,11 @@ func (c *Config) Validate() error {
 	}
 	if c.Security.CSP.Enabled && strings.TrimSpace(c.Security.CSP.Policy) == "" {
 		return fmt.Errorf("security.csp.policy is required when CSP is enabled")
+	}
+	c.Metrics.ListenAddr = strings.TrimSpace(c.Metrics.ListenAddr)
+	c.Metrics.Token = strings.TrimSpace(c.Metrics.Token)
+	if err := c.Security.CredentialEncryption.validate(c.Totp.EncryptionKey); err != nil {
+		return err
 	}
 	if c.LinuxDo.Enabled {
 		if strings.TrimSpace(c.LinuxDo.ClientID) == "" {

@@ -4,10 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
+	"time"
 
 	entsql "entgo.io/ent/dialect/sql"
 	"github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/crypto"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/google/wire"
 	"github.com/redis/go-redis/v9"
@@ -71,14 +75,14 @@ var ProviderSet = wire.NewSet(
 	NewGroupRepository,
 	NewAdminGroupRepository,
 	NewCompositeModelRouteRepository,
-	NewAccountRepository,
+	ProvideAccountRepository,
 	ProvideAccountLifecycleRepository,
 	ProvideASNAccountQuarantineRepo,
 	ProvideOAuthRefreshDueRepository,
-	NewAdminAccountRepository,
+	ProvideAdminAccountRepository,
 	NewScheduledTestPlanRepository,   // 定时测试计划仓储
 	NewScheduledTestResultRepository, // 定时测试结果仓储
-	NewProxyRepository,
+	ProvideProxyRepository,
 	ProvideProxyIsolationRepository,
 	ProvideASNProxyQuarantineRepo,
 	NewASNBanWindowStore,
@@ -161,6 +165,7 @@ var ProviderSet = wire.NewSet(
 
 	// Encryptors
 	NewAESEncryptor,
+	ProvideCredentialEnvelopeEncryptor,
 
 	// Backup infrastructure
 	NewPgDumper,
@@ -326,4 +331,90 @@ func ProvideAntigravityImageConcurrencyCache(c service.ConcurrencyCache) service
 		return ic
 	}
 	return nil
+}
+
+// ProvideCredentialEnvelopeEncryptor builds the optional AES-256-GCM envelope
+// encryptor used for account credentials and proxy passwords.
+// Returns (nil, nil) when credential encryption is disabled; fails closed on
+// any misconfiguration when enabled.
+func ProvideCredentialEnvelopeEncryptor(cfg *config.Config) (*crypto.EnvelopeEncryptor, error) {
+	if cfg == nil || !cfg.Security.CredentialEncryption.Enabled {
+		return nil, nil
+	}
+	ceCfg := cfg.Security.CredentialEncryption
+	providerName := strings.ToLower(strings.TrimSpace(ceCfg.Provider))
+	if providerName == "" {
+		providerName = crypto.ProviderEnv
+	}
+	activeKeyID := strings.TrimSpace(ceCfg.ActiveKeyID)
+
+	var (
+		kekProvider crypto.KEKProvider
+		err         error
+	)
+	switch providerName {
+	case crypto.ProviderEnv, crypto.ProviderFile:
+		keys, resolveErr := ceCfg.ResolveLocalKeys()
+		if resolveErr != nil {
+			return nil, fmt.Errorf("credential encryption resolve local keys: %w", resolveErr)
+		}
+		defer func() {
+			for id, raw := range keys {
+				clear(raw)
+				delete(keys, id)
+			}
+		}()
+		kekProvider, err = crypto.NewLocalKEKProvider(activeKeyID, keys)
+		if err != nil {
+			return nil, fmt.Errorf("credential encryption init local KEK provider: %w", err)
+		}
+	case crypto.ProviderAWSKMS, crypto.ProviderGCPKMS, crypto.ProviderVault:
+		kekProvider, err = crypto.NewExternalKEKProvider(context.Background(), crypto.ExternalKEKConfig{
+			Provider:    providerName,
+			ActiveKeyID: activeKeyID,
+			Options:     ceCfg.Keys,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("credential encryption init external KEK provider %q: %w", providerName, err)
+		}
+	default:
+		return nil, fmt.Errorf("credential encryption unsupported provider %q", ceCfg.Provider)
+	}
+
+	if ceCfg.DEKCacheTTLSeconds < 0 {
+		_ = kekProvider.Close()
+		return nil, fmt.Errorf("credential encryption dek_cache_ttl_seconds must be non-negative")
+	}
+
+	enc, err := crypto.NewEnvelopeEncryptor(kekProvider, crypto.EnvelopeOptions{
+		DEKCacheTTL:           time.Duration(ceCfg.DEKCacheTTLSeconds) * time.Second,
+		DEKCacheMaxEntries:    ceCfg.DEKCacheMaxEntries,
+		RejectPlaintextOnRead: ceCfg.RejectPlaintextOnRead,
+	})
+	if err != nil {
+		_ = kekProvider.Close()
+		return nil, fmt.Errorf("credential encryption init envelope encryptor: %w", err)
+	}
+	return enc, nil
+}
+
+// ProvideAccountRepository creates the account repository with optional envelope encryption wired.
+func ProvideAccountRepository(client *ent.Client, sqlDB *sql.DB, schedulerCache service.SchedulerCache, enc *crypto.EnvelopeEncryptor) service.AccountRepository {
+	repo := newAccountRepositoryWithSQL(client, sqlDB, schedulerCache)
+	repo.SetCredentialEncryptor(enc)
+	return repo
+}
+
+// ProvideAdminAccountRepository creates the admin account repository with optional envelope encryption wired.
+func ProvideAdminAccountRepository(client *ent.Client, sqlDB *sql.DB, schedulerCache service.SchedulerCache, enc *crypto.EnvelopeEncryptor) service.AdminAccountRepository {
+	repo := newAccountRepositoryWithSQL(client, sqlDB, schedulerCache)
+	repo.SetCredentialEncryptor(enc)
+	return repo
+}
+
+// ProvideProxyRepository creates the proxy repository with optional envelope encryption wired.
+func ProvideProxyRepository(client *ent.Client, sqlDB *sql.DB, enc *crypto.EnvelopeEncryptor) service.ProxyRepository {
+	repo := newProxyRepositoryWithSQL(client, sqlDB)
+	repo.SetCredentialEncryptor(enc)
+	return repo
 }

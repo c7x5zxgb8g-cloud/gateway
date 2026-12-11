@@ -15,6 +15,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +28,7 @@ import (
 	dbpredicate "github.com/Wei-Shaw/sub2api/ent/predicate"
 	dbproxy "github.com/Wei-Shaw/sub2api/ent/proxy"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/crypto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -50,7 +53,8 @@ type accountRepository struct {
 	// 确保粘性会话能及时感知账号不可用状态。
 	// Used to proactively sync account snapshot to cache when status changes,
 	// ensuring sticky sessions can promptly detect unavailable accounts.
-	schedulerCache service.SchedulerCache
+	schedulerCache      service.SchedulerCache
+	credentialEncryptor *crypto.EnvelopeEncryptor
 }
 
 var _ service.AccountLifecycleRepository = (*accountRepository)(nil)
@@ -144,11 +148,159 @@ func newAccountRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor, schedul
 	return &accountRepository{client: client, sql: sqlq, schedulerCache: schedulerCache}
 }
 
+// SetCredentialEncryptor configures the optional envelope encryptor for account
+// credentials (and preloaded proxy passwords). Passing nil disables encryption
+// (legacy passthrough).
+func (r *accountRepository) SetCredentialEncryptor(enc *crypto.EnvelopeEncryptor) {
+	if r == nil {
+		return
+	}
+	r.credentialEncryptor = enc
+}
+
+func hasSensitivePlaintextCredentials(creds map[string]any) bool {
+	for k, v := range creds {
+		if !crypto.IsSensitiveCredentialKey(k) {
+			continue
+		}
+		if s, ok := v.(string); ok && s != "" && !crypto.IsEnvelopeCiphertext(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripSensitiveCredentials(creds map[string]any) map[string]any {
+	out := make(map[string]any, len(creds))
+	for k, v := range creds {
+		if crypto.IsSensitiveCredentialKey(k) {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func unmarshalCredentialsJSON(raw []byte) (map[string]any, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, nil
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func normalizeJSONForCompare(v any) (any, bool) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, false
+	}
+	var out any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func credentialsEqual(a, b map[string]any) bool {
+	na, okA := normalizeJSONForCompare(normalizeJSONMap(a))
+	nb, okB := normalizeJSONForCompare(normalizeJSONMap(b))
+	if !okA || !okB {
+		return false
+	}
+	return reflect.DeepEqual(na, nb)
+}
+
+func jsonValueEqual(a, b any) bool {
+	na, okA := normalizeJSONForCompare(a)
+	nb, okB := normalizeJSONForCompare(b)
+	if !okA || !okB {
+		return false
+	}
+	return reflect.DeepEqual(na, nb)
+}
+
+func (r *accountRepository) withAccountTx(ctx context.Context, fn func(ctx context.Context, exec sqlExecutor) error) error {
+	if contextTx := dbent.TxFromContext(ctx); contextTx != nil {
+		return fn(ctx, contextTx.Client())
+	}
+	if r.client != nil {
+		tx, err := r.client.Tx(ctx)
+		if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+			return err
+		}
+		if tx != nil {
+			defer func() { _ = tx.Rollback() }()
+			txCtx := dbent.NewTxContext(ctx, tx)
+			if err := fn(txCtx, tx.Client()); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+		return fn(ctx, r.client)
+	}
+	if r.sql == nil {
+		return errors.New("account repository SQL executor is not configured")
+	}
+	return fn(ctx, r.sql)
+}
+
+func (r *accountRepository) encryptCredentialsForStorage(ctx context.Context, accountID int64, creds map[string]any) (map[string]any, error) {
+	normalized := normalizeJSONMap(creds)
+	if r == nil || r.credentialEncryptor == nil {
+		return normalized, nil
+	}
+	enc, _, err := r.credentialEncryptor.EncryptCredentialMap(ctx, accountID, normalized)
+	if err != nil {
+		return nil, err
+	}
+	return normalizeJSONMap(enc), nil
+}
+
+func (r *accountRepository) decryptCredentialsFromStorage(ctx context.Context, accountID int64, creds map[string]any) (map[string]any, error) {
+	if creds == nil {
+		return nil, nil
+	}
+	if r == nil || r.credentialEncryptor == nil {
+		return copyJSONMap(creds), nil
+	}
+	return r.credentialEncryptor.DecryptCredentialMap(ctx, accountID, creds)
+}
+
+func (r *accountRepository) accountEntityToServiceWithCrypto(ctx context.Context, m *dbent.Account) (*service.Account, error) {
+	out := accountEntityToService(m)
+	if out == nil || r == nil || r.credentialEncryptor == nil || len(out.Credentials) == 0 {
+		return out, nil
+	}
+	dec, err := r.credentialEncryptor.DecryptCredentialMap(ctx, out.ID, out.Credentials)
+	if err != nil {
+		return nil, err
+	}
+	out.Credentials = dec
+	return out, nil
+}
+
+func (r *accountRepository) proxyEntityToServiceWithCrypto(ctx context.Context, m *dbent.Proxy) (*service.Proxy, error) {
+	out := proxyEntityToService(m)
+	if out == nil || r == nil || r.credentialEncryptor == nil || out.Password == "" {
+		return out, nil
+	}
+	dec, err := r.credentialEncryptor.Decrypt(ctx, out.Password, crypto.ProxyPasswordAAD(out.ID))
+	if err != nil {
+		return nil, err
+	}
+	out.Password = dec
+	return out, nil
+}
+
 func (r *accountRepository) Create(ctx context.Context, account *service.Account) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.Create(ctx, account)
 	}
-	if err := createAccountRecord(ctx, r.client, account); err != nil {
+	if err := createAccountRecordWithCrypto(ctx, r.client, account, r.credentialEncryptor); err != nil {
 		return err
 	}
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, buildSchedulerGroupPayload(account.GroupIDs)); err != nil {
@@ -158,16 +310,43 @@ func (r *accountRepository) Create(ctx context.Context, account *service.Account
 }
 
 func createAccountRecord(ctx context.Context, client *dbent.Client, account *service.Account) error {
+	return createAccountRecordWithCrypto(ctx, client, account, nil)
+}
+
+func createAccountRecordWithCrypto(ctx context.Context, client *dbent.Client, account *service.Account, enc *crypto.EnvelopeEncryptor) error {
 	if account == nil {
 		return service.ErrAccountNilInput
 	}
 
-	builder := client.Account.Create().
+	normalizedCreds := normalizeJSONMap(account.Credentials)
+	encryptAfterInsert := enc != nil && hasSensitivePlaintextCredentials(normalizedCreds)
+
+	execClient := client
+	var ownedTx *dbent.Tx
+	if encryptAfterInsert && dbent.TxFromContext(ctx) == nil {
+		tx, txErr := client.Tx(ctx)
+		if txErr != nil && !errors.Is(txErr, dbent.ErrTxStarted) {
+			return txErr
+		}
+		if tx != nil {
+			defer func() { _ = tx.Rollback() }()
+			ctx = dbent.NewTxContext(ctx, tx)
+			execClient = tx.Client()
+			ownedTx = tx
+		}
+	}
+
+	initialCreds := normalizedCreds
+	if encryptAfterInsert {
+		initialCreds = stripSensitiveCredentials(normalizedCreds)
+	}
+
+	builder := execClient.Account.Create().
 		SetName(account.Name).
 		SetNillableNotes(account.Notes).
 		SetPlatform(account.Platform).
 		SetType(account.Type).
-		SetCredentials(normalizeJSONMap(account.Credentials)).
+		SetCredentials(initialCreds).
 		SetExtra(normalizeJSONMap(account.Extra)).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
@@ -244,6 +423,26 @@ func createAccountRecord(ctx context.Context, client *dbent.Client, account *ser
 		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
 	}
 
+	if encryptAfterInsert {
+		encCreds, _, encErr := enc.EncryptCredentialMap(ctx, created.ID, normalizedCreds)
+		if encErr != nil {
+			return encErr
+		}
+		encJSON, marshalErr := json.Marshal(normalizeJSONMap(encCreds))
+		if marshalErr != nil {
+			return marshalErr
+		}
+		if _, updErr := execClient.ExecContext(ctx, `UPDATE accounts SET credentials = $1::jsonb WHERE id = $2 AND deleted_at IS NULL`, string(encJSON), created.ID); updErr != nil {
+			return translatePersistenceError(updErr, service.ErrAccountNotFound, nil)
+		}
+	}
+
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
+			return err
+		}
+	}
+
 	account.ID = created.ID
 	account.CreatedAt = created.CreatedAt
 	account.UpdatedAt = created.UpdatedAt
@@ -284,7 +483,7 @@ func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account
 		return err
 	}
 
-	if err := createAccountRecord(ctx, txClient, account); err != nil {
+	if err := createAccountRecordWithCrypto(ctx, txClient, account, r.credentialEncryptor); err != nil {
 		return err
 	}
 	if len(groups) > 0 {
@@ -382,14 +581,21 @@ func (r *accountRepository) GetByIDs(ctx context.Context, ids []int64) ([]*servi
 
 	outByID := make(map[int64]*service.Account, len(entAccounts))
 	for _, entAcc := range entAccounts {
-		out := accountEntityToService(entAcc)
+		out, decErr := r.accountEntityToServiceWithCrypto(ctx, entAcc)
+		if decErr != nil {
+			return nil, decErr
+		}
 		if out == nil {
 			continue
 		}
 
 		// Prefer the preloaded proxy edge when available.
 		if entAcc.Edges.Proxy != nil {
-			out.Proxy = proxyEntityToService(entAcc.Edges.Proxy)
+			proxySvc, proxyErr := r.proxyEntityToServiceWithCrypto(ctx, entAcc.Edges.Proxy)
+			if proxyErr != nil {
+				return nil, proxyErr
+			}
+			out.Proxy = proxySvc
 		}
 
 		if groups, ok := groupsByAccount[entAcc.ID]; ok {
@@ -573,11 +779,16 @@ func (r *accountRepository) updateLockedAccount(
 	account *service.Account,
 	settings service.AccountBillingSettingsUpdate,
 ) (*dbent.Account, error) {
-	extra, err := lockAndMergeAccountProbeExtra(ctx, client, account, settings)
+	extra, err := lockAndMergeAccountProbeExtraWithCrypto(ctx, client, account, settings, r.credentialEncryptor)
 	if err != nil {
 		return nil, err
 	}
 	account.Extra = extra
+
+	storageCreds, err := r.encryptCredentialsForStorage(ctx, account.ID, account.Credentials)
+	if err != nil {
+		return nil, err
+	}
 
 	schedulable := account.Schedulable
 	if account.Status == service.StatusError {
@@ -587,7 +798,7 @@ func (r *accountRepository) updateLockedAccount(
 	builder := client.Account.UpdateOneID(account.ID).
 		SetPlatform(account.Platform).
 		SetType(account.Type).
-		SetCredentials(normalizeJSONMap(account.Credentials)).
+		SetCredentials(storageCreds).
 		SetExtra(extra).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
@@ -715,75 +926,20 @@ func lockAndMergeAccountProbeExtra(
 	account *service.Account,
 	settings service.AccountBillingSettingsUpdate,
 ) (map[string]any, error) {
-	credentials, err := json.Marshal(normalizeJSONMap(account.Credentials))
-	if err != nil {
-		return nil, err
-	}
+	return lockAndMergeAccountProbeExtraWithCrypto(ctx, client, account, settings, nil)
+}
+
+func lockAndMergeAccountProbeExtraWithCrypto(
+	ctx context.Context,
+	client *dbent.Client,
+	account *service.Account,
+	settings service.AccountBillingSettingsUpdate,
+	enc *crypto.EnvelopeEncryptor,
+) (map[string]any, error) {
+	normalizedCreds := normalizeJSONMap(account.Credentials)
 	var proxyID any
 	if account.ProxyID != nil {
 		proxyID = *account.ProxyID
-	}
-	rows, err := client.QueryContext(ctx, `
-		SELECT
-			platform = $2
-			AND type = $3
-			AND credentials = $4::jsonb
-			AND proxy_id IS NOT DISTINCT FROM $5,
-			COALESCE(
-				platform IN (`+ollamaCloudUsagePlatformsSQL+`)
-				AND $2 IN (`+ollamaCloudUsagePlatformsSQL+`)
-				AND type = 'apikey'
-				AND $3 = 'apikey'
-				AND credentials -> 'api_key' IS NOT DISTINCT FROM $4::jsonb -> 'api_key'
-				AND `+ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'")+`
-				AND `+ollamaCloudBaseURLMatchesSQL("$4::jsonb ->> 'base_url'")+`,
-				false
-			),
-			proxy_id IS NOT DISTINCT FROM $5,
-			extra -> 'upstream_billing_probe_enabled',
-			extra -> 'upstream_billing_rate_sync_enabled',
-			extra -> 'upstream_billing_probe',
-			extra -> 'ollama_cloud_usage_session',
-			extra -> 'ollama_cloud_usage_auto_refresh',
-			extra -> 'ollama_cloud_usage_snapshot',
-			COALESCE(
-				(
-					-- opencode_go 平台分支：新旧都是 opencode_go Go 订阅（account_mode
-					-- 未设置/非 zen 均为 Go，与 GetOpenCodeAccountMode 默认兼容一致），
-					-- 不校验 base_url。
-					(platform = 'opencode_go' AND $2 = 'opencode_go'
-						AND COALESCE(btrim(credentials ->> 'account_mode') <> 'zen', true)
-						AND COALESCE(btrim($4::jsonb ->> 'account_mode') <> 'zen', true))
-					-- 挂载白名单分支：新旧平台都在白名单内且 base_url 均为官方
-					-- OpenCode Go 基址（与 Ollama 同范式，允许白名单内跨平台）。
-					OR (platform IN (`+opencodeGoUsageMountPlatformsSQL+`)
-						AND $2 IN (`+opencodeGoUsageMountPlatformsSQL+`)
-						AND `+opencodeGoBaseURLMatchSQLPrefix+`credentials ->> 'base_url'`+opencodeGoBaseURLMatchSQLSuffix+`
-						AND `+opencodeGoBaseURLMatchSQLPrefix+`$4::jsonb ->> 'base_url'`+opencodeGoBaseURLMatchSQLSuffix+`)
-				)
-				AND type = 'apikey'
-				AND $3 = 'apikey'
-				AND credentials -> 'api_key' IS NOT DISTINCT FROM $4::jsonb -> 'api_key',
-				false
-			),
-			extra -> 'opencode_go_usage_auto_refresh',
-			extra -> 'opencode_go_usage_snapshot',
-			extra -> 'grok_observed_models',
-			extra -> 'upstream_model_metadata',
-			extra -> 'upstream_billing_group_sync_enabled'
-		FROM accounts
-		WHERE id = $1 AND deleted_at IS NULL
-		FOR NO KEY UPDATE
-	`, account.ID, account.Platform, account.Type, string(credentials), proxyID)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-		return nil, service.ErrAccountNotFound
 	}
 
 	var (
@@ -803,27 +959,192 @@ func lockAndMergeAccountProbeExtra(
 		currentGrokObservedModels      []byte
 		currentUpstreamModelMetadata   []byte
 	)
-	if err := rows.Scan(
-		&identityUnchanged,
-		&ollamaGroupIdentityUnchanged,
-		&ollamaProxyIdentityUnchanged,
-		&currentEnabled,
-		&currentRateSyncEnabled,
-		&currentSnapshot,
-		&currentOllamaSession,
-		&currentOllamaAutoRefresh,
-		&currentOllamaSnapshot,
-		&opencodeGroupIdentityUnchanged,
-		&currentOpenCodeAutoRefresh,
-		&currentOpenCodeSnapshot,
-		&currentGrokObservedModels,
-		&currentUpstreamModelMetadata,
-		&currentGroupSyncEnabled,
-	); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+
+	if enc == nil {
+		credentials, err := json.Marshal(normalizedCreds)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := client.QueryContext(ctx, `
+			SELECT
+				platform = $2
+				AND type = $3
+				AND credentials = $4::jsonb
+				AND proxy_id IS NOT DISTINCT FROM $5,
+				COALESCE(
+					platform IN (`+ollamaCloudUsagePlatformsSQL+`)
+					AND $2 IN (`+ollamaCloudUsagePlatformsSQL+`)
+					AND type = 'apikey'
+					AND $3 = 'apikey'
+					AND credentials -> 'api_key' IS NOT DISTINCT FROM $4::jsonb -> 'api_key'
+					AND `+ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'")+`
+					AND `+ollamaCloudBaseURLMatchesSQL("$4::jsonb ->> 'base_url'")+`,
+					false
+				),
+				proxy_id IS NOT DISTINCT FROM $5,
+				extra -> 'upstream_billing_probe_enabled',
+				extra -> 'upstream_billing_rate_sync_enabled',
+				extra -> 'upstream_billing_probe',
+				extra -> 'ollama_cloud_usage_session',
+				extra -> 'ollama_cloud_usage_auto_refresh',
+				extra -> 'ollama_cloud_usage_snapshot',
+				COALESCE(
+					(
+						-- opencode_go 平台分支：新旧都是 opencode_go Go 订阅（account_mode
+						-- 未设置/非 zen 均为 Go，与 GetOpenCodeAccountMode 默认兼容一致），
+						-- 不校验 base_url。
+						(platform = 'opencode_go' AND $2 = 'opencode_go'
+							AND COALESCE(btrim(credentials ->> 'account_mode') <> 'zen', true)
+							AND COALESCE(btrim($4::jsonb ->> 'account_mode') <> 'zen', true))
+						-- 挂载白名单分支：新旧平台都在白名单内且 base_url 均为官方
+						-- OpenCode Go 基址（与 Ollama 同范式，允许白名单内跨平台）。
+						OR (platform IN (`+opencodeGoUsageMountPlatformsSQL+`)
+							AND $2 IN (`+opencodeGoUsageMountPlatformsSQL+`)
+							AND `+opencodeGoBaseURLMatchSQLPrefix+`credentials ->> 'base_url'`+opencodeGoBaseURLMatchSQLSuffix+`
+							AND `+opencodeGoBaseURLMatchSQLPrefix+`$4::jsonb ->> 'base_url'`+opencodeGoBaseURLMatchSQLSuffix+`)
+					)
+					AND type = 'apikey'
+					AND $3 = 'apikey'
+					AND credentials -> 'api_key' IS NOT DISTINCT FROM $4::jsonb -> 'api_key',
+					false
+				),
+				extra -> 'opencode_go_usage_auto_refresh',
+				extra -> 'opencode_go_usage_snapshot',
+				extra -> 'grok_observed_models',
+				extra -> 'upstream_model_metadata',
+				extra -> 'upstream_billing_group_sync_enabled'
+			FROM accounts
+			WHERE id = $1 AND deleted_at IS NULL
+			FOR NO KEY UPDATE
+		`, account.ID, account.Platform, account.Type, string(credentials), proxyID)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = rows.Close() }()
+		if !rows.Next() {
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
+			return nil, service.ErrAccountNotFound
+		}
+		if err := rows.Scan(
+			&identityUnchanged,
+			&ollamaGroupIdentityUnchanged,
+			&ollamaProxyIdentityUnchanged,
+			&currentEnabled,
+			&currentRateSyncEnabled,
+			&currentSnapshot,
+			&currentOllamaSession,
+			&currentOllamaAutoRefresh,
+			&currentOllamaSnapshot,
+			&opencodeGroupIdentityUnchanged,
+			&currentOpenCodeAutoRefresh,
+			&currentOpenCodeSnapshot,
+			&currentGrokObservedModels,
+			&currentUpstreamModelMetadata,
+			&currentGroupSyncEnabled,
+		); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	} else {
+		nonSensitiveJSON, err := json.Marshal(stripSensitiveCredentials(normalizedCreds))
+		if err != nil {
+			return nil, err
+		}
+		rows, err := client.QueryContext(ctx, `
+			SELECT
+				platform = $2
+				AND type = $3
+				AND proxy_id IS NOT DISTINCT FROM $5,
+				COALESCE(
+					platform IN (`+ollamaCloudUsagePlatformsSQL+`)
+					AND $2 IN (`+ollamaCloudUsagePlatformsSQL+`)
+					AND type = 'apikey'
+					AND $3 = 'apikey'
+					AND `+ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'")+`
+					AND `+ollamaCloudBaseURLMatchesSQL("$4::jsonb ->> 'base_url'")+`,
+					false
+				),
+				proxy_id IS NOT DISTINCT FROM $5,
+				extra -> 'upstream_billing_probe_enabled',
+				extra -> 'upstream_billing_rate_sync_enabled',
+				extra -> 'upstream_billing_probe',
+				extra -> 'ollama_cloud_usage_session',
+				extra -> 'ollama_cloud_usage_auto_refresh',
+				extra -> 'ollama_cloud_usage_snapshot',
+				COALESCE(
+					(
+						(platform = 'opencode_go' AND $2 = 'opencode_go'
+							AND COALESCE(btrim(credentials ->> 'account_mode') <> 'zen', true)
+							AND COALESCE(btrim($4::jsonb ->> 'account_mode') <> 'zen', true))
+						OR (platform IN (`+opencodeGoUsageMountPlatformsSQL+`)
+							AND $2 IN (`+opencodeGoUsageMountPlatformsSQL+`)
+							AND `+opencodeGoBaseURLMatchSQLPrefix+`credentials ->> 'base_url'`+opencodeGoBaseURLMatchSQLSuffix+`
+							AND `+opencodeGoBaseURLMatchSQLPrefix+`$4::jsonb ->> 'base_url'`+opencodeGoBaseURLMatchSQLSuffix+`)
+					)
+					AND type = 'apikey'
+					AND $3 = 'apikey',
+					false
+				),
+				extra -> 'opencode_go_usage_auto_refresh',
+				extra -> 'opencode_go_usage_snapshot',
+				extra -> 'grok_observed_models',
+				extra -> 'upstream_model_metadata',
+				extra -> 'upstream_billing_group_sync_enabled',
+				credentials
+			FROM accounts
+			WHERE id = $1 AND deleted_at IS NULL
+			FOR NO KEY UPDATE
+		`, account.ID, account.Platform, account.Type, string(nonSensitiveJSON), proxyID)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = rows.Close() }()
+		if !rows.Next() {
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
+			return nil, service.ErrAccountNotFound
+		}
+		var storedCredsRaw []byte
+		if err := rows.Scan(
+			&identityUnchanged,
+			&ollamaGroupIdentityUnchanged,
+			&ollamaProxyIdentityUnchanged,
+			&currentEnabled,
+			&currentRateSyncEnabled,
+			&currentSnapshot,
+			&currentOllamaSession,
+			&currentOllamaAutoRefresh,
+			&currentOllamaSnapshot,
+			&opencodeGroupIdentityUnchanged,
+			&currentOpenCodeAutoRefresh,
+			&currentOpenCodeSnapshot,
+			&currentGrokObservedModels,
+			&currentUpstreamModelMetadata,
+			&currentGroupSyncEnabled,
+			&storedCredsRaw,
+		); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		storedCreds, unmarshalErr := unmarshalCredentialsJSON(storedCredsRaw)
+		if unmarshalErr != nil {
+			return nil, unmarshalErr
+		}
+		decryptedStored, decErr := enc.DecryptCredentialMap(ctx, account.ID, storedCreds)
+		if decErr != nil {
+			return nil, decErr
+		}
+		identityUnchanged = identityUnchanged && credentialsEqual(decryptedStored, normalizedCreds)
+		apiKeyUnchanged := jsonValueEqual(decryptedStored["api_key"], normalizedCreds["api_key"])
+		ollamaGroupIdentityUnchanged = ollamaGroupIdentityUnchanged && apiKeyUnchanged
+		opencodeGroupIdentityUnchanged = opencodeGroupIdentityUnchanged && apiKeyUnchanged
 	}
 
 	extra := copyJSONMap(normalizeJSONMap(account.Extra))
@@ -955,7 +1276,11 @@ func decodeAccountExtraJSON(raw []byte) (any, bool, error) {
 }
 
 func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, credentials map[string]any) error {
-	payload, err := json.Marshal(normalizeJSONMap(credentials))
+	normalizedCreds := normalizeJSONMap(credentials)
+	if r.credentialEncryptor != nil {
+		return r.updateCredentialsWithCrypto(ctx, id, normalizedCreds)
+	}
+	payload, err := json.Marshal(normalizedCreds)
 	if err != nil {
 		return err
 	}
@@ -1066,6 +1391,182 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 		return service.ErrAccountNotFound
 	}
 	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+		return err
+	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if contextTx == nil {
+		r.syncSchedulerAccountSnapshot(baseCtx, id)
+	}
+	return nil
+}
+
+func (r *accountRepository) updateCredentialsWithCrypto(ctx context.Context, id int64, normalizedCreds map[string]any) error {
+	baseCtx := ctx
+	contextTx := dbent.TxFromContext(ctx)
+	var exec sqlExecutor = r.sql
+	var tx *dbent.Tx
+	if contextTx != nil {
+		exec = contextTx.Client()
+	} else if r.client != nil {
+		var txErr error
+		tx, txErr = r.client.Tx(ctx)
+		if txErr != nil && !errors.Is(txErr, dbent.ErrTxStarted) {
+			return txErr
+		}
+		if tx != nil {
+			defer func() { _ = tx.Rollback() }()
+			ctx = dbent.NewTxContext(ctx, tx)
+			exec = tx.Client()
+		} else {
+			exec = r.client
+		}
+	}
+	if exec == nil {
+		return errors.New("account repository SQL executor is not configured")
+	}
+
+	nonSensitiveJSON, err := json.Marshal(stripSensitiveCredentials(normalizedCreds))
+	if err != nil {
+		return err
+	}
+	rows, err := exec.QueryContext(ctx, `
+		SELECT
+			credentials,
+			type = 'apikey',
+			COALESCE(
+				(platform = 'opencode_go'
+					AND COALESCE(btrim(credentials ->> 'account_mode') <> 'zen', true))
+				OR (platform IN (`+opencodeGoUsageMountPlatformsSQL+`)
+					AND `+opencodeGoBaseURLMatchSQLPrefix+`credentials ->> 'base_url'`+opencodeGoBaseURLMatchSQLSuffix+`),
+				false
+			),
+			COALESCE(
+				(platform = 'opencode_go'
+					AND COALESCE(btrim($2::jsonb ->> 'account_mode') <> 'zen', true) IS NOT TRUE)
+				OR (platform IN (`+opencodeGoUsageMountPlatformsSQL+`)
+					AND (`+opencodeGoBaseURLMatchSQLPrefix+`$2::jsonb ->> 'base_url'`+opencodeGoBaseURLMatchSQLSuffix+`) IS NOT TRUE),
+				false
+			),
+			platform IN (`+ollamaCloudUsagePlatformsSQL+`),
+			COALESCE(NOT (
+				`+ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'")+`
+				AND `+ollamaCloudBaseURLMatchesSQL("$2::jsonb ->> 'base_url'")+`
+			), true)
+		FROM accounts
+		WHERE id = $1 AND deleted_at IS NULL
+		FOR NO KEY UPDATE
+	`, id, string(nonSensitiveJSON))
+	if err != nil {
+		return err
+	}
+	if !rows.Next() {
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil {
+			return rowsErr
+		}
+		return service.ErrAccountNotFound
+	}
+	var (
+		storedCredsRaw       []byte
+		isAPIKey             bool
+		oldOpencodeIdentity  bool
+		newOpencodeInvalid   bool
+		isOllamaPlatform     bool
+		ollamaBaseURLChanged bool
+	)
+	if scanErr := rows.Scan(
+		&storedCredsRaw,
+		&isAPIKey,
+		&oldOpencodeIdentity,
+		&newOpencodeInvalid,
+		&isOllamaPlatform,
+		&ollamaBaseURLChanged,
+	); scanErr != nil {
+		_ = rows.Close()
+		return scanErr
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		_ = rows.Close()
+		return rowsErr
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return closeErr
+	}
+
+	storedCreds, err := unmarshalCredentialsJSON(storedCredsRaw)
+	if err != nil {
+		return err
+	}
+	decryptedStored, err := r.decryptCredentialsFromStorage(ctx, id, storedCreds)
+	if err != nil {
+		return err
+	}
+
+	credsChanged := !credentialsEqual(decryptedStored, normalizedCreds)
+	apiKeyChanged := !jsonValueEqual(decryptedStored["api_key"], normalizedCreds["api_key"])
+	clearOpencode := isAPIKey && credsChanged && oldOpencodeIdentity && (apiKeyChanged || newOpencodeInvalid)
+	clearOllama := !clearOpencode && isOllamaPlatform && isAPIKey && credsChanged && (apiKeyChanged || ollamaBaseURLChanged)
+	clearProbe := !clearOpencode && !clearOllama && isAPIKey && credsChanged
+
+	encryptedCreds, err := r.encryptCredentialsForStorage(ctx, id, normalizedCreds)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(encryptedCreds)
+	if err != nil {
+		return err
+	}
+
+	oauthExpiresAt := service.ExtractOAuthExpiresAt(normalizedCreds)
+	oauthExpiresAtClause := `oauth_expires_at = CASE WHEN type = 'oauth' THEN NULL ELSE oauth_expires_at END,`
+	execArgs := []any{string(payload), id, clearOpencode, clearOllama, clearProbe}
+	if oauthExpiresAt != nil {
+		oauthExpiresAtClause = `oauth_expires_at = CASE WHEN type = 'oauth' THEN $6::timestamptz ELSE oauth_expires_at END,`
+		execArgs = append(execArgs, *oauthExpiresAt)
+	}
+	result, err := exec.ExecContext(ctx, `
+		UPDATE accounts
+		SET
+			credentials = $1::jsonb,
+			`+oauthExpiresAtClause+`
+			extra = CASE
+				WHEN $3
+				THEN COALESCE(extra, '{}'::jsonb)
+					- 'upstream_billing_probe'
+					- 'opencode_go_usage_auto_refresh'
+					- 'opencode_go_usage_snapshot'
+					- 'ollama_cloud_usage_session'
+					- 'ollama_cloud_usage_auto_refresh'
+					- 'ollama_cloud_usage_snapshot'
+				WHEN $4
+				THEN COALESCE(extra, '{}'::jsonb)
+					- 'upstream_billing_probe'
+					- 'ollama_cloud_usage_session'
+					- 'ollama_cloud_usage_auto_refresh'
+					- 'ollama_cloud_usage_snapshot'
+				WHEN $5
+				THEN COALESCE(extra, '{}'::jsonb) - 'upstream_billing_probe'
+				ELSE extra
+			END,
+			updated_at = NOW()
+		WHERE id = $2 AND deleted_at IS NULL
+	`, execArgs...)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return service.ErrAccountNotFound
+	}
+	if err := enqueueSchedulerOutbox(ctx, exec, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
 		return err
 	}
 	if tx != nil {
@@ -1719,12 +2220,132 @@ func (r *accountRepository) SetError(ctx context.Context, id int64, errorMsg str
 	return nil
 }
 
+func (r *accountRepository) lockAndVerifyAccountCredentials(
+	ctx context.Context,
+	exec sqlExecutor,
+	id int64,
+	selectQuery string,
+	selectArgs []any,
+	expectedCreds map[string]any,
+	requireBlankRefreshToken bool,
+) (bool, error) {
+	rows, err := exec.QueryContext(ctx, selectQuery, selectArgs...)
+	if err != nil {
+		return false, err
+	}
+	if !rows.Next() {
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil {
+			return false, rowsErr
+		}
+		return false, nil
+	}
+	var rawCreds []byte
+	if scanErr := rows.Scan(&rawCreds); scanErr != nil {
+		_ = rows.Close()
+		return false, scanErr
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		_ = rows.Close()
+		return false, rowsErr
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return false, closeErr
+	}
+
+	storedCreds, err := unmarshalCredentialsJSON(rawCreds)
+	if err != nil {
+		return false, err
+	}
+	decryptedStored, err := r.decryptCredentialsFromStorage(ctx, id, storedCreds)
+	if err != nil {
+		return false, err
+	}
+	if !credentialsEqual(decryptedStored, expectedCreds) {
+		return false, nil
+	}
+	if requireBlankRefreshToken {
+		if rt, ok := decryptedStored["refresh_token"].(string); ok && strings.TrimSpace(rt) != "" {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (r *accountRepository) SetGrokCredentialErrorIfMatch(
 	ctx context.Context,
 	id int64,
 	snapshot service.GrokCredentialMutationSnapshot,
 	errorMsg string,
 ) (bool, error) {
+	if r.credentialEncryptor != nil {
+		expectedCreds, err := unmarshalCredentialsJSON([]byte(snapshot.CredentialsJSON))
+		if err != nil {
+			return false, err
+		}
+		if expectedCreds == nil {
+			return false, nil
+		}
+		var updated bool
+		err = r.withAccountTx(ctx, func(txCtx context.Context, exec sqlExecutor) error {
+			matched, matchErr := r.lockAndVerifyAccountCredentials(txCtx, exec, id, `
+				SELECT a.credentials
+				FROM accounts AS a
+				WHERE a.id = $1
+					AND a.deleted_at IS NULL
+					AND a.status = $2
+					AND a.platform = $3
+					AND a.type = $4
+					AND a.schedulable IS TRUE
+					AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= NOW())
+					AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= NOW())
+					AND (a.overload_until IS NULL OR a.overload_until <= NOW())
+					AND (a.auto_pause_on_expired IS NOT TRUE OR a.expires_at IS NULL OR a.expires_at > NOW())
+					AND a.proxy_id IS NOT DISTINCT FROM $5
+					AND ($6 <> $7 OR (
+						a.proxy_id IS NOT NULL AND NOT EXISTS (
+							SELECT 1 FROM proxies p WHERE p.id = a.proxy_id AND p.deleted_at IS NULL
+						)
+					))
+				FOR UPDATE
+			`, []any{
+				id, service.StatusActive, service.PlatformGrok, service.AccountTypeOAuth,
+				snapshot.ProxyID, errorMsg, string(service.GrokCredentialReasonProxyInvalid),
+			}, expectedCreds, false)
+			if matchErr != nil || !matched {
+				return matchErr
+			}
+			result, execErr := exec.ExecContext(txCtx, `
+				WITH updated AS (
+				UPDATE accounts AS a
+				SET status = $1,
+					error_message = $2,
+					schedulable = false,
+					updated_at = NOW()
+				WHERE a.id = $3 AND a.deleted_at IS NULL
+				RETURNING a.id
+				)
+				INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+				SELECT $4, updated.id, NULL, NULL FROM updated
+			`, service.StatusError, errorMsg, id, service.SchedulerOutboxEventAccountChanged)
+			if execErr != nil {
+				return execErr
+			}
+			affected, raErr := result.RowsAffected()
+			if raErr != nil {
+				return raErr
+			}
+			updated = affected > 0
+			return nil
+		})
+		if err != nil || !updated {
+			return false, err
+		}
+		r.syncSchedulerAccountSnapshotDetached(ctx, id)
+		return true, nil
+	}
+
 	result, err := r.sql.ExecContext(ctx, `
 		WITH updated AS (
 		UPDATE accounts AS a
@@ -1778,7 +2399,56 @@ func (r *accountRepository) SetGrokOAuthErrorIfCredentialsUnchanged(
 	expectedCredentials map[string]any,
 	errorMsg string,
 ) (bool, error) {
-	if r == nil || r.sql == nil {
+	if r == nil || (r.sql == nil && r.client == nil) {
+		return false, errors.New("account repository SQL executor is not configured")
+	}
+	if r.credentialEncryptor != nil {
+		normalizedExpected := normalizeJSONMap(expectedCredentials)
+		var updated bool
+		err := r.withAccountTx(ctx, func(txCtx context.Context, exec sqlExecutor) error {
+			matched, matchErr := r.lockAndVerifyAccountCredentials(txCtx, exec, id, `
+				SELECT a.credentials
+				FROM accounts AS a
+				WHERE a.id = $1
+					AND a.deleted_at IS NULL
+					AND a.platform = $2
+					AND a.type = $3
+					AND a.status = $4
+				FOR UPDATE
+			`, []any{id, service.PlatformGrok, service.AccountTypeOAuth, service.StatusActive}, normalizedExpected, true)
+			if matchErr != nil || !matched {
+				return matchErr
+			}
+			result, execErr := exec.ExecContext(txCtx, `
+				WITH updated AS (
+				UPDATE accounts AS a
+				SET status = $1,
+					error_message = $2,
+					schedulable = FALSE,
+					updated_at = NOW()
+				WHERE a.id = $3 AND a.deleted_at IS NULL
+				RETURNING a.id
+				)
+				INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+				SELECT $4, updated.id, NULL, NULL FROM updated
+			`, service.StatusError, errorMsg, id, service.SchedulerOutboxEventAccountChanged)
+			if execErr != nil {
+				return execErr
+			}
+			affected, raErr := result.RowsAffected()
+			if raErr != nil {
+				return raErr
+			}
+			updated = affected > 0
+			return nil
+		})
+		if err != nil || !updated {
+			return false, err
+		}
+		r.syncSchedulerAccountSnapshotDetached(ctx, id)
+		return true, nil
+	}
+	if r.sql == nil {
 		return false, errors.New("account repository SQL executor is not configured")
 	}
 	expectedJSON, err := json.Marshal(normalizeJSONMap(expectedCredentials))
@@ -1862,7 +2532,75 @@ func (r *accountRepository) updateOAuthCredentialsIfUnchanged(
 	expectedProxyID *int64,
 	credentials map[string]any,
 ) (bool, error) {
-	if r == nil || r.sql == nil {
+	if r == nil || (r.sql == nil && r.client == nil) {
+		return false, errors.New("account repository SQL executor is not configured")
+	}
+	if r.credentialEncryptor != nil {
+		normalizedExpected := normalizeJSONMap(expectedCredentials)
+		normalizedNext := normalizeJSONMap(credentials)
+		var updated bool
+		err := r.withAccountTx(ctx, func(txCtx context.Context, exec sqlExecutor) error {
+			matched, matchErr := r.lockAndVerifyAccountCredentials(txCtx, exec, id, `
+				SELECT a.credentials
+				FROM accounts AS a
+				WHERE a.id = $1
+					AND a.deleted_at IS NULL
+					AND a.platform = $2
+					AND a.type = $3
+					AND a.proxy_id IS NOT DISTINCT FROM $4
+					AND ($2 <> 'openai' OR a.parent_account_id IS NULL)
+				FOR UPDATE
+			`, []any{id, platform, service.AccountTypeOAuth, expectedProxyID}, normalizedExpected, false)
+			if matchErr != nil || !matched {
+				return matchErr
+			}
+			encryptedCreds, encErr := r.encryptCredentialsForStorage(txCtx, id, normalizedNext)
+			if encErr != nil {
+				return encErr
+			}
+			credentialsJSON, marshalErr := json.Marshal(encryptedCreds)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			oauthExpiresAt := service.ExtractOAuthExpiresAt(normalizedNext)
+			oauthExpiresAtSQL := ""
+			args := []any{
+				string(credentialsJSON),
+				id,
+				service.SchedulerOutboxEventAccountChanged,
+			}
+			if oauthExpiresAt != nil {
+				oauthExpiresAtSQL = ",\n\t\t\toauth_expires_at = $4::timestamptz"
+				args = append(args, *oauthExpiresAt)
+			}
+			result, execErr := exec.ExecContext(txCtx, `
+				WITH updated AS (
+				UPDATE accounts AS a
+				SET credentials = $1::jsonb`+oauthExpiresAtSQL+`,
+					updated_at = NOW()
+				WHERE a.id = $2 AND a.deleted_at IS NULL
+				RETURNING a.id
+				)
+				INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+				SELECT $3, updated.id, NULL, NULL FROM updated
+			`, args...)
+			if execErr != nil {
+				return execErr
+			}
+			affected, raErr := result.RowsAffected()
+			if raErr != nil {
+				return raErr
+			}
+			updated = affected > 0
+			return nil
+		})
+		if err != nil || !updated {
+			return false, err
+		}
+		r.syncSchedulerAccountSnapshotDetached(ctx, id)
+		return true, nil
+	}
+	if r.sql == nil {
 		return false, errors.New("account repository SQL executor is not configured")
 	}
 	expectedJSON, err := json.Marshal(normalizeJSONMap(expectedCredentials))
@@ -1930,7 +2668,57 @@ func (r *accountRepository) SetGrokOAuthRefreshErrorIfCredentialsUnchanged(
 	expectedProxyID *int64,
 	errorMsg string,
 ) (bool, error) {
-	if r == nil || r.sql == nil {
+	if r == nil || (r.sql == nil && r.client == nil) {
+		return false, errors.New("account repository SQL executor is not configured")
+	}
+	if r.credentialEncryptor != nil {
+		normalizedExpected := normalizeJSONMap(expectedCredentials)
+		var updated bool
+		err := r.withAccountTx(ctx, func(txCtx context.Context, exec sqlExecutor) error {
+			matched, matchErr := r.lockAndVerifyAccountCredentials(txCtx, exec, id, `
+				SELECT a.credentials
+				FROM accounts AS a
+				WHERE a.id = $1
+					AND a.deleted_at IS NULL
+					AND a.platform = $2
+					AND a.type = $3
+					AND a.status = $4
+					AND a.proxy_id IS NOT DISTINCT FROM $5
+				FOR UPDATE
+			`, []any{id, service.PlatformGrok, service.AccountTypeOAuth, service.StatusActive, expectedProxyID}, normalizedExpected, false)
+			if matchErr != nil || !matched {
+				return matchErr
+			}
+			result, execErr := exec.ExecContext(txCtx, `
+				WITH updated AS (
+				UPDATE accounts AS a
+				SET status = $1,
+					error_message = $2,
+					schedulable = FALSE,
+					updated_at = NOW()
+				WHERE a.id = $3 AND a.deleted_at IS NULL
+				RETURNING a.id
+				)
+				INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+				SELECT $4, updated.id, NULL, NULL FROM updated
+			`, service.StatusError, errorMsg, id, service.SchedulerOutboxEventAccountChanged)
+			if execErr != nil {
+				return execErr
+			}
+			affected, raErr := result.RowsAffected()
+			if raErr != nil {
+				return raErr
+			}
+			updated = affected > 0
+			return nil
+		})
+		if err != nil || !updated {
+			return false, err
+		}
+		r.syncSchedulerAccountSnapshotDetached(ctx, id)
+		return true, nil
+	}
+	if r.sql == nil {
 		return false, errors.New("account repository SQL executor is not configured")
 	}
 	expectedJSON, err := json.Marshal(normalizeJSONMap(expectedCredentials))
@@ -1991,7 +2779,57 @@ func (r *accountRepository) SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnc
 	until time.Time,
 	reason string,
 ) (bool, error) {
-	if r == nil || r.sql == nil {
+	if r == nil || (r.sql == nil && r.client == nil) {
+		return false, errors.New("account repository SQL executor is not configured")
+	}
+	if r.credentialEncryptor != nil {
+		normalizedExpected := normalizeJSONMap(expectedCredentials)
+		var updated bool
+		err := r.withAccountTx(ctx, func(txCtx context.Context, exec sqlExecutor) error {
+			matched, matchErr := r.lockAndVerifyAccountCredentials(txCtx, exec, id, `
+				SELECT a.credentials
+				FROM accounts AS a
+				WHERE a.id = $1
+					AND a.deleted_at IS NULL
+					AND a.platform = $2
+					AND a.type = $3
+					AND a.status = $4
+					AND a.proxy_id IS NOT DISTINCT FROM $5
+					AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until < $6)
+				FOR UPDATE
+			`, []any{id, service.PlatformGrok, service.AccountTypeOAuth, service.StatusActive, expectedProxyID, until}, normalizedExpected, false)
+			if matchErr != nil || !matched {
+				return matchErr
+			}
+			result, execErr := exec.ExecContext(txCtx, `
+				WITH updated AS (
+				UPDATE accounts AS a
+				SET temp_unschedulable_until = $1,
+					temp_unschedulable_reason = $2,
+					updated_at = NOW()
+				WHERE a.id = $3 AND a.deleted_at IS NULL
+				RETURNING a.id
+				)
+				INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+				SELECT $4, updated.id, NULL, NULL FROM updated
+			`, until, reason, id, service.SchedulerOutboxEventAccountChanged)
+			if execErr != nil {
+				return execErr
+			}
+			affected, raErr := result.RowsAffected()
+			if raErr != nil {
+				return raErr
+			}
+			updated = affected > 0
+			return nil
+		})
+		if err != nil || !updated {
+			return false, err
+		}
+		r.syncSchedulerAccountSnapshotDetached(ctx, id)
+		return true, nil
+	}
+	if r.sql == nil {
 		return false, errors.New("account repository SQL executor is not configured")
 	}
 	expectedJSON, err := json.Marshal(normalizeJSONMap(expectedCredentials))
@@ -2809,6 +3647,67 @@ func (r *accountRepository) SetGrokCredentialTempUnschedulableIfMatch(
 	until time.Time,
 	reason string,
 ) (bool, error) {
+	if r.credentialEncryptor != nil {
+		expectedCreds, err := unmarshalCredentialsJSON([]byte(snapshot.CredentialsJSON))
+		if err != nil {
+			return false, err
+		}
+		if expectedCreds == nil {
+			return false, nil
+		}
+		var updated bool
+		err = r.withAccountTx(ctx, func(txCtx context.Context, exec sqlExecutor) error {
+			matched, matchErr := r.lockAndVerifyAccountCredentials(txCtx, exec, id, `
+				SELECT a.credentials
+				FROM accounts AS a
+				WHERE a.id = $1
+					AND a.deleted_at IS NULL
+					AND a.status = $2
+					AND a.platform = $3
+					AND a.type = $4
+					AND a.schedulable IS TRUE
+					AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= NOW())
+					AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= NOW())
+					AND (a.overload_until IS NULL OR a.overload_until <= NOW())
+					AND (a.auto_pause_on_expired IS NOT TRUE OR a.expires_at IS NULL OR a.expires_at > NOW())
+					AND a.proxy_id IS NOT DISTINCT FROM $5
+				FOR UPDATE
+			`, []any{id, service.StatusActive, service.PlatformGrok, service.AccountTypeOAuth, snapshot.ProxyID}, expectedCreds, false)
+			if matchErr != nil || !matched {
+				return matchErr
+			}
+			result, execErr := exec.ExecContext(txCtx, `
+				WITH updated AS (
+				UPDATE accounts AS a
+				SET temp_unschedulable_until = CASE
+						WHEN a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until < $1 THEN $1
+						ELSE a.temp_unschedulable_until
+					END,
+					temp_unschedulable_reason = $2,
+					updated_at = NOW()
+				WHERE a.id = $3 AND a.deleted_at IS NULL
+				RETURNING a.id
+				)
+				INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+				SELECT $4, updated.id, NULL, NULL FROM updated
+			`, until, reason, id, service.SchedulerOutboxEventAccountChanged)
+			if execErr != nil {
+				return execErr
+			}
+			affected, raErr := result.RowsAffected()
+			if raErr != nil {
+				return raErr
+			}
+			updated = affected > 0
+			return nil
+		})
+		if err != nil || !updated {
+			return false, err
+		}
+		r.syncSchedulerAccountSnapshotDetached(ctx, id)
+		return true, nil
+	}
+
 	result, err := r.sql.ExecContext(ctx, `
 		WITH updated AS (
 		UPDATE accounts AS a
@@ -3371,7 +4270,7 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 		return err
 	}
 	client := clientFromContext(ctx, r.client)
-	proxyMatches, err := lockAndMatchProbeProxyIdentity(ctx, client, account)
+	proxyMatches, err := lockAndMatchProbeProxyIdentityWithCrypto(ctx, client, account, r.credentialEncryptor)
 	if err != nil {
 		return err
 	}
@@ -3382,32 +4281,73 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 	if account.ProxyID != nil {
 		proxyID = *account.ProxyID
 	}
-	result, err := client.ExecContext(ctx, `
-		UPDATE accounts
-		SET
-			extra = COALESCE(extra, '{}'::jsonb) || $1::jsonb,
-			rate_multiplier = CASE
-				WHEN $10::numeric IS NOT NULL
-					AND extra @> '{"upstream_billing_probe_enabled": true}'::jsonb
-					AND extra @> '{"upstream_billing_rate_sync_enabled": true}'::jsonb
-				THEN $10::numeric
-				ELSE rate_multiplier
-			END,
-			name = CASE WHEN extra @> '{"upstream_billing_group_sync_enabled": true, "upstream_billing_probe_enabled": true}'::jsonb
-				THEN COALESCE(NULLIF($11, ''), name) ELSE name END,
-			notes = CASE WHEN extra @> '{"upstream_billing_group_sync_enabled": true, "upstream_billing_probe_enabled": true}'::jsonb
-				THEN COALESCE(NULLIF($12, ''), notes) ELSE notes END,
-			updated_at = NOW()
-		WHERE id = $2
-			AND platform = $3
-			AND type = $4
-			AND credentials = $5::jsonb
-			AND proxy_id IS NOT DISTINCT FROM $6
-			AND COALESCE(extra -> 'upstream_billing_probe', 'null'::jsonb) = $7::jsonb
-			AND COALESCE(extra -> 'upstream_billing_probe_enabled', 'null'::jsonb) = $8::jsonb
-			AND COALESCE(extra -> 'upstream_billing_rate_sync_enabled', 'null'::jsonb) = $9::jsonb
-			AND deleted_at IS NULL
-	`, string(payload), account.ID, account.Platform, account.Type, string(credentials), proxyID, string(expectedSnapshotJSON), string(expectedEnabledJSON), string(expectedRateSyncEnabledJSON), rateMultiplier, group.Name, group.Description)
+	var result sql.Result
+	if r.credentialEncryptor != nil {
+		matched, matchErr := r.lockAndVerifyAccountCredentials(ctx, client, account.ID, `
+			SELECT credentials
+			FROM accounts
+			WHERE id = $1
+				AND platform = $2
+				AND type = $3
+				AND proxy_id IS NOT DISTINCT FROM $4
+				AND COALESCE(extra -> 'upstream_billing_probe', 'null'::jsonb) = $5::jsonb
+				AND COALESCE(extra -> 'upstream_billing_probe_enabled', 'null'::jsonb) = $6::jsonb
+				AND COALESCE(extra -> 'upstream_billing_rate_sync_enabled', 'null'::jsonb) = $7::jsonb
+				AND deleted_at IS NULL
+			FOR UPDATE
+		`, []any{account.ID, account.Platform, account.Type, proxyID, string(expectedSnapshotJSON), string(expectedEnabledJSON), string(expectedRateSyncEnabledJSON)}, normalizeJSONMap(account.Credentials), false)
+		if matchErr != nil {
+			return matchErr
+		}
+		if !matched {
+			return service.ErrUpstreamBillingProbeIdentityChanged
+		}
+		result, err = client.ExecContext(ctx, `
+			UPDATE accounts
+			SET
+				extra = COALESCE(extra, '{}'::jsonb) || $1::jsonb,
+				rate_multiplier = CASE
+					WHEN $3::numeric IS NOT NULL
+						AND extra @> '{"upstream_billing_probe_enabled": true}'::jsonb
+						AND extra @> '{"upstream_billing_rate_sync_enabled": true}'::jsonb
+					THEN $3::numeric
+					ELSE rate_multiplier
+				END,
+				name = CASE WHEN extra @> '{"upstream_billing_group_sync_enabled": true, "upstream_billing_probe_enabled": true}'::jsonb
+					THEN COALESCE(NULLIF($4, ''), name) ELSE name END,
+				notes = CASE WHEN extra @> '{"upstream_billing_group_sync_enabled": true, "upstream_billing_probe_enabled": true}'::jsonb
+					THEN COALESCE(NULLIF($5, ''), notes) ELSE notes END,
+				updated_at = NOW()
+			WHERE id = $2 AND deleted_at IS NULL
+		`, string(payload), account.ID, rateMultiplier, group.Name, group.Description)
+	} else {
+		result, err = client.ExecContext(ctx, `
+			UPDATE accounts
+			SET
+				extra = COALESCE(extra, '{}'::jsonb) || $1::jsonb,
+				rate_multiplier = CASE
+					WHEN $10::numeric IS NOT NULL
+						AND extra @> '{"upstream_billing_probe_enabled": true}'::jsonb
+						AND extra @> '{"upstream_billing_rate_sync_enabled": true}'::jsonb
+					THEN $10::numeric
+					ELSE rate_multiplier
+				END,
+				name = CASE WHEN extra @> '{"upstream_billing_group_sync_enabled": true, "upstream_billing_probe_enabled": true}'::jsonb
+					THEN COALESCE(NULLIF($11, ''), name) ELSE name END,
+				notes = CASE WHEN extra @> '{"upstream_billing_group_sync_enabled": true, "upstream_billing_probe_enabled": true}'::jsonb
+					THEN COALESCE(NULLIF($12, ''), notes) ELSE notes END,
+				updated_at = NOW()
+			WHERE id = $2
+				AND platform = $3
+				AND type = $4
+				AND credentials = $5::jsonb
+				AND proxy_id IS NOT DISTINCT FROM $6
+				AND COALESCE(extra -> 'upstream_billing_probe', 'null'::jsonb) = $7::jsonb
+				AND COALESCE(extra -> 'upstream_billing_probe_enabled', 'null'::jsonb) = $8::jsonb
+				AND COALESCE(extra -> 'upstream_billing_rate_sync_enabled', 'null'::jsonb) = $9::jsonb
+				AND deleted_at IS NULL
+		`, string(payload), account.ID, account.Platform, account.Type, string(credentials), proxyID, string(expectedSnapshotJSON), string(expectedEnabledJSON), string(expectedRateSyncEnabledJSON), rateMultiplier, group.Name, group.Description)
+	}
 	if err != nil {
 		return err
 	}
@@ -3422,6 +4362,10 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 }
 
 func lockAndMatchProbeProxyIdentity(ctx context.Context, client *dbent.Client, account *service.Account) (bool, error) {
+	return lockAndMatchProbeProxyIdentityWithCrypto(ctx, client, account, nil)
+}
+
+func lockAndMatchProbeProxyIdentityWithCrypto(ctx context.Context, client *dbent.Client, account *service.Account, enc *crypto.EnvelopeEncryptor) (bool, error) {
 	if account.ProxyID == nil {
 		return true, nil
 	}
@@ -3448,7 +4392,17 @@ func lockAndMatchProbeProxyIdentity(ctx context.Context, client *dbent.Client, a
 	if err := rows.Scan(&current.protocol, &current.host, &current.port, &current.username, &current.password, &current.status); err != nil {
 		return false, err
 	}
-	return current == proxyProbeIdentityFromService(account.Proxy), rows.Err()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if enc != nil && current.password != "" {
+		dec, decErr := enc.Decrypt(ctx, current.password, crypto.ProxyPasswordAAD(*account.ProxyID))
+		if decErr != nil {
+			return false, decErr
+		}
+		current.password = dec
+	}
+	return current == proxyProbeIdentityFromService(account.Proxy), nil
 }
 
 func shouldEnqueueSchedulerOutboxForExtraUpdates(updates map[string]any) bool {
@@ -3500,6 +4454,9 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		return 0, nil
 	}
 	updates.Extra = stripCodexFingerprintSeedFromExtraUpdate(updates.Extra)
+	if r.credentialEncryptor != nil && hasSensitivePlaintextCredentials(updates.Credentials) {
+		return r.bulkUpdateWithEncryptedCredentials(ctx, ids, updates)
+	}
 
 	setClauses := make([]string, 0, 8)
 	args := make([]any, 0, 8)
@@ -3795,6 +4752,326 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	return rows, nil
 }
 
+func (r *accountRepository) bulkUpdateWithEncryptedCredentials(ctx context.Context, ids []int64, updates service.AccountBulkUpdate) (int64, error) {
+	uniqueIDs := make([]int64, 0, len(ids))
+	seenIDs := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if _, seen := seenIDs[id]; seen {
+			continue
+		}
+		seenIDs[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) == 0 {
+		return 0, nil
+	}
+
+	baseCtx := ctx
+	contextTx := dbent.TxFromContext(ctx)
+	exec := r.sql
+	var tx *dbent.Tx
+	if contextTx != nil {
+		exec = contextTx.Client()
+	} else if r.client != nil {
+		var txErr error
+		tx, txErr = r.client.Tx(ctx)
+		if txErr != nil && !errors.Is(txErr, dbent.ErrTxStarted) {
+			return 0, txErr
+		}
+		if tx != nil {
+			defer func() { _ = tx.Rollback() }()
+			ctx = dbent.NewTxContext(ctx, tx)
+			exec = tx.Client()
+		}
+	}
+	if exec == nil {
+		return 0, errors.New("account repository SQL executor is not configured")
+	}
+
+	if updates.ProbeEnabled != nil {
+		if updates.Extra == nil {
+			updates.Extra = make(map[string]any)
+		} else {
+			updates.Extra = copyJSONMap(updates.Extra)
+		}
+		updates.Extra[service.UpstreamBillingProbeEnabledExtraKey] = *updates.ProbeEnabled
+	}
+
+	_, hasAPIKeyUpdate := updates.Credentials["api_key"]
+	var totalRows int64
+
+	for _, id := range uniqueIDs {
+		apiKeyChanged := false
+		if hasAPIKeyUpdate {
+			selectQuery := "SELECT credentials FROM accounts WHERE id = $1 AND deleted_at IS NULL"
+			selectArgs := []any{id}
+			if updates.ProbeEnabled != nil {
+				selectQuery += " AND type = $2"
+				selectArgs = append(selectArgs, service.AccountTypeAPIKey)
+			}
+			selectQuery += " FOR NO KEY UPDATE"
+			rows, queryErr := exec.QueryContext(ctx, selectQuery, selectArgs...)
+			if queryErr != nil {
+				return 0, queryErr
+			}
+			if !rows.Next() {
+				rowsErr := rows.Err()
+				_ = rows.Close()
+				if rowsErr != nil {
+					return 0, rowsErr
+				}
+				continue
+			}
+			var rawCreds []byte
+			if scanErr := rows.Scan(&rawCreds); scanErr != nil {
+				_ = rows.Close()
+				return 0, scanErr
+			}
+			if rowsErr := rows.Err(); rowsErr != nil {
+				_ = rows.Close()
+				return 0, rowsErr
+			}
+			if closeErr := rows.Close(); closeErr != nil {
+				return 0, closeErr
+			}
+			storedCreds, unmarshalErr := unmarshalCredentialsJSON(rawCreds)
+			if unmarshalErr != nil {
+				return 0, unmarshalErr
+			}
+			decryptedStored, decErr := r.decryptCredentialsFromStorage(ctx, id, storedCreds)
+			if decErr != nil {
+				return 0, decErr
+			}
+			apiKeyChanged = !jsonValueEqual(decryptedStored["api_key"], updates.Credentials["api_key"])
+		}
+
+		encryptedCreds, encErr := r.encryptCredentialsForStorage(ctx, id, updates.Credentials)
+		if encErr != nil {
+			return 0, encErr
+		}
+		credPayload, marshalErr := json.Marshal(encryptedCreds)
+		if marshalErr != nil {
+			return 0, marshalErr
+		}
+
+		setClauses := make([]string, 0, 8)
+		args := make([]any, 0, 8)
+		idx := 1
+		ollamaProxyIdentityChanged := ""
+
+		if updates.Name != nil {
+			setClauses = append(setClauses, "name = $"+itoa(idx))
+			args = append(args, *updates.Name)
+			idx++
+		}
+		if updates.ProxyID != nil {
+			if *updates.ProxyID == 0 {
+				setClauses = append(setClauses, "proxy_id = NULL")
+				ollamaProxyIdentityChanged = "proxy_id IS NOT NULL"
+			} else {
+				proxyPlaceholder := "$" + itoa(idx)
+				setClauses = append(setClauses, "proxy_id = "+proxyPlaceholder)
+				ollamaProxyIdentityChanged = "proxy_id IS DISTINCT FROM " + proxyPlaceholder
+				args = append(args, *updates.ProxyID)
+				idx++
+			}
+		}
+		if updates.Concurrency != nil {
+			setClauses = append(setClauses, "concurrency = $"+itoa(idx))
+			args = append(args, *updates.Concurrency)
+			idx++
+		}
+		if updates.Priority != nil {
+			setClauses = append(setClauses, "priority = $"+itoa(idx))
+			args = append(args, *updates.Priority)
+			idx++
+		}
+		if updates.RateMultiplier != nil {
+			setClauses = append(setClauses, "rate_multiplier = $"+itoa(idx))
+			args = append(args, *updates.RateMultiplier)
+			idx++
+		}
+		if updates.LoadFactor != nil {
+			if *updates.LoadFactor <= 0 {
+				setClauses = append(setClauses, "load_factor = NULL")
+			} else {
+				setClauses = append(setClauses, "load_factor = $"+itoa(idx))
+				args = append(args, *updates.LoadFactor)
+				idx++
+			}
+		}
+		if updates.Status != nil {
+			setClauses = append(setClauses, "status = $"+itoa(idx))
+			args = append(args, *updates.Status)
+			idx++
+		}
+		if updates.Schedulable != nil {
+			setClauses = append(setClauses, "schedulable = $"+itoa(idx))
+			args = append(args, *updates.Schedulable)
+			idx++
+		}
+
+		credentialPlaceholder := "$" + itoa(idx)
+		credExpr := "COALESCE(credentials, '{}'::jsonb) || " + credentialPlaceholder + "::jsonb"
+		if rawBase, hasBase := updates.Credentials["base_url"].(string); hasBase && strings.TrimSpace(rawBase) != "" {
+			if _, hasAPIBaseURLs := updates.Credentials["api_base_urls"]; !hasAPIBaseURLs {
+				baseExpr := "btrim(" + credentialPlaceholder + "::jsonb ->> 'base_url')"
+				anthropicBaseExpr := "COALESCE(NULLIF(regexp_replace(" + baseExpr + ", '/v1/?$', ''), ''), " + baseExpr + ")"
+				credExpr = "CASE WHEN platform = 'ollama_cloud' AND jsonb_typeof(credentials -> 'api_base_urls') = 'object' THEN (" + credExpr + ") || jsonb_build_object('api_base_urls', jsonb_build_object('chat_completions', " + baseExpr + ", 'responses', " + baseExpr + ", 'anthropic', " + anthropicBaseExpr + ")) ELSE " + credExpr + " END"
+			}
+		}
+		setClauses = append(setClauses, "credentials = "+credExpr)
+		args = append(args, credPayload)
+		idx++
+
+		ollamaGroupIdentityChanges := make([]string, 0, 2)
+		if hasAPIKeyUpdate && apiKeyChanged {
+			ollamaGroupIdentityChanges = append(ollamaGroupIdentityChanges, "TRUE")
+		}
+		if _, ok := updates.Credentials["base_url"]; ok {
+			ollamaGroupIdentityChanges = append(ollamaGroupIdentityChanges,
+				"COALESCE(NOT ("+ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'")+
+					" AND "+ollamaCloudBaseURLMatchesSQL(credentialPlaceholder+"::jsonb ->> 'base_url'")+"), true)")
+		}
+
+		opencodeGroupIdentityChanges := make([]string, 0, 3)
+		opencodeOldBaseURL := opencodeGoBaseURLMatchSQLPrefix + "credentials ->> 'base_url'" + opencodeGoBaseURLMatchSQLSuffix
+		opencodeOldUsageIdentity := "((platform = 'opencode_go' AND COALESCE(btrim(credentials ->> 'account_mode') <> 'zen', true))" +
+			" OR (platform IN (" + opencodeGoUsageMountPlatformsSQL + ") AND " + opencodeOldBaseURL + "))"
+		if hasAPIKeyUpdate && apiKeyChanged {
+			opencodeGroupIdentityChanges = append(opencodeGroupIdentityChanges, opencodeOldUsageIdentity)
+		}
+		if _, ok := updates.Credentials["base_url"]; ok {
+			opencodeGroupIdentityChanges = append(opencodeGroupIdentityChanges,
+				"platform IN ("+opencodeGoUsageMountPlatformsSQL+") AND "+opencodeOldBaseURL+
+					" AND ("+opencodeGoBaseURLMatchSQLPrefix+credentialPlaceholder+"::jsonb ->> 'base_url'"+opencodeGoBaseURLMatchSQLSuffix+") IS NOT TRUE")
+		}
+		if _, ok := updates.Credentials["account_mode"]; ok {
+			opencodeGroupIdentityChanges = append(opencodeGroupIdentityChanges,
+				"platform = 'opencode_go' AND COALESCE(btrim(credentials ->> 'account_mode') <> 'zen', true)"+
+					" AND COALESCE(btrim("+credentialPlaceholder+"::jsonb ->> 'account_mode') <> 'zen', true) IS NOT TRUE")
+		}
+
+		if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || len(opencodeGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || updates.EnsureCodexFingerprintSeed {
+			extraExpression := "COALESCE(extra, '{}'::jsonb)"
+			if len(updates.Extra) > 0 {
+				payload, err := json.Marshal(updates.Extra)
+				if err != nil {
+					return 0, err
+				}
+				extraExpression += " || $" + itoa(idx) + "::jsonb"
+				args = append(args, payload)
+				idx++
+				if upstreamBillingProbeExplicitlyDisabled(updates.Extra) || upstreamBillingProbeSnapshotClearRequested(updates.Extra) {
+					extraExpression = "(" + extraExpression + ") - 'upstream_billing_probe'"
+				}
+				if ollamaCloudUsageSnapshotClearRequested(updates.Extra) {
+					extraExpression = "(" + extraExpression + ") - 'ollama_cloud_usage_snapshot'"
+				}
+			}
+			eligibleAccount := "platform IN (" + ollamaCloudUsagePlatformsSQL + ") AND type = 'apikey'"
+			groupIdentityChanged := ""
+			if len(ollamaGroupIdentityChanges) > 0 {
+				groupIdentityChanged = "(" + eligibleAccount + " AND (" + joinClauses(ollamaGroupIdentityChanges, " OR ") + "))"
+			}
+			snapshotIdentityChanged := groupIdentityChanged
+			if ollamaProxyIdentityChanged != "" {
+				proxyChanged := "(" + eligibleAccount + " AND " + ollamaProxyIdentityChanged + ")"
+				if snapshotIdentityChanged == "" {
+					snapshotIdentityChanged = proxyChanged
+				} else {
+					snapshotIdentityChanged = "(" + snapshotIdentityChanged + " OR " + proxyChanged + ")"
+				}
+			}
+			opencodeEligibleAccount := "type = 'apikey' AND " + opencodeOldUsageIdentity
+			opencodeGroupIdentityChanged := ""
+			if len(opencodeGroupIdentityChanges) > 0 {
+				opencodeGroupIdentityChanged = "(" + opencodeEligibleAccount + " AND (" + joinClauses(opencodeGroupIdentityChanges, " OR ") + "))"
+			}
+			opencodeSnapshotIdentityChanged := opencodeGroupIdentityChanged
+			if ollamaProxyIdentityChanged != "" {
+				opencodeProxyChanged := "(" + opencodeEligibleAccount + " AND " + ollamaProxyIdentityChanged + ")"
+				if opencodeSnapshotIdentityChanged == "" {
+					opencodeSnapshotIdentityChanged = opencodeProxyChanged
+				} else {
+					opencodeSnapshotIdentityChanged = "(" + opencodeSnapshotIdentityChanged + " OR " + opencodeProxyChanged + ")"
+				}
+			}
+			caseBranches := make([]string, 0, 4)
+			if opencodeGroupIdentityChanged != "" {
+				caseBranches = append(caseBranches,
+					" WHEN "+opencodeGroupIdentityChanged+" THEN ("+extraExpression+") - 'opencode_go_usage_auto_refresh' - 'opencode_go_usage_snapshot'")
+			}
+			if opencodeSnapshotIdentityChanged != "" {
+				caseBranches = append(caseBranches,
+					" WHEN "+opencodeSnapshotIdentityChanged+" THEN ("+extraExpression+") - 'opencode_go_usage_snapshot'")
+			}
+			if groupIdentityChanged != "" {
+				caseBranches = append(caseBranches,
+					" WHEN "+groupIdentityChanged+" THEN ("+extraExpression+") - 'ollama_cloud_usage_session' - 'ollama_cloud_usage_auto_refresh' - 'ollama_cloud_usage_snapshot'")
+			}
+			if snapshotIdentityChanged != "" {
+				caseBranches = append(caseBranches,
+					" WHEN "+snapshotIdentityChanged+" THEN ("+extraExpression+") - 'ollama_cloud_usage_snapshot'")
+			}
+			if len(caseBranches) > 0 {
+				extraExpression = "CASE" + strings.Join(caseBranches, "") + " ELSE " + extraExpression + " END"
+			}
+			if updates.EnsureCodexFingerprintSeed {
+				extraExpression = ensureCodexFingerprintSeedSQL(extraExpression)
+			}
+			setClauses = append(setClauses, "extra = "+extraExpression)
+		}
+
+		setClauses = append(setClauses, "updated_at = NOW()")
+		whereClause := " WHERE id = $" + itoa(idx) + " AND deleted_at IS NULL"
+		args = append(args, id)
+		idx++
+		if updates.ProbeEnabled != nil {
+			whereClause += " AND type = $" + itoa(idx)
+			args = append(args, service.AccountTypeAPIKey)
+		}
+		query := "UPDATE accounts SET " + joinClauses(setClauses, ", ") + whereClause
+		result, execErr := exec.ExecContext(ctx, query, args...)
+		if execErr != nil {
+			return 0, execErr
+		}
+		affected, raErr := result.RowsAffected()
+		if raErr != nil {
+			return 0, raErr
+		}
+		totalRows += affected
+	}
+
+	if updates.ProbeEnabled != nil && totalRows != int64(len(uniqueIDs)) {
+		return 0, service.ErrUpstreamBillingProbeAccountInvalid
+	}
+	if totalRows > 0 {
+		payload := map[string]any{"account_ids": ids}
+		if err := enqueueSchedulerOutbox(ctx, exec, service.SchedulerOutboxEventAccountBulkChanged, nil, nil, payload); err != nil {
+			return 0, err
+		}
+	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+	}
+	if totalRows > 0 && contextTx == nil {
+		shouldSync := false
+		if updates.Status != nil && (*updates.Status == service.StatusError || *updates.Status == service.StatusDisabled) {
+			shouldSync = true
+		}
+		if updates.Schedulable != nil && !*updates.Schedulable {
+			shouldSync = true
+		}
+		if shouldSync {
+			r.syncSchedulerAccountSnapshots(baseCtx, ids)
+		}
+	}
+	return totalRows, nil
+}
+
 type accountGroupQueryOptions struct {
 	status               string
 	schedulable          bool
@@ -3895,7 +5172,10 @@ func (r *accountRepository) accountsToService(ctx context.Context, accounts []*d
 
 	outAccounts := make([]service.Account, 0, len(accounts))
 	for _, acc := range accounts {
-		out := accountEntityToService(acc)
+		out, decErr := r.accountEntityToServiceWithCrypto(ctx, acc)
+		if decErr != nil {
+			return nil, decErr
+		}
 		if out == nil {
 			continue
 		}
@@ -3961,7 +5241,11 @@ func (r *accountRepository) loadProxies(ctx context.Context, proxyIDs []int64) (
 			return nil, err
 		}
 		for _, p := range proxies {
-			proxyMap[p.ID] = proxyEntityToService(p)
+			proxySvc, decErr := r.proxyEntityToServiceWithCrypto(ctx, p)
+			if decErr != nil {
+				return nil, decErr
+			}
+			proxyMap[p.ID] = proxySvc
 		}
 	}
 	return proxyMap, nil
@@ -4590,9 +5874,106 @@ func (r *accountRepository) ListShadowsByParent(ctx context.Context, parentID in
 	}
 	out := make([]*service.Account, 0, len(rows))
 	for _, m := range rows {
-		out = append(out, accountEntityToService(m))
+		svcAcc, decErr := r.accountEntityToServiceWithCrypto(ctx, m)
+		if decErr != nil {
+			return nil, decErr
+		}
+		out = append(out, svcAcc)
 	}
 	return out, nil
+}
+
+// BackfillEncryptedCredentials cursor-paginates over all non-deleted accounts
+// and encrypts any plaintext sensitive credential keys in-place using
+// AccountCredentialAAD(id, field). Rows whose sensitive keys are empty or
+// already encrypted (enc:v1:) are skipped, making this operation idempotent.
+func (r *accountRepository) BackfillEncryptedCredentials(ctx context.Context, batchSize int) (processed int, updated int, err error) {
+	if r == nil || r.credentialEncryptor == nil {
+		return 0, 0, errors.New("account repository credential encryptor is not configured")
+	}
+	if r.sql == nil {
+		return 0, 0, errors.New("account repository SQL executor not configured")
+	}
+	if batchSize <= 0 {
+		batchSize = defaultCredentialBackfillBatchSize
+	}
+
+	type rowItem struct {
+		id       int64
+		rawCreds []byte
+	}
+
+	var afterID int64
+	for {
+		rows, queryErr := r.sql.QueryContext(ctx, `
+			SELECT id, credentials
+			FROM accounts
+			WHERE id > $1 AND deleted_at IS NULL
+			ORDER BY id ASC
+			LIMIT $2
+		`, afterID, batchSize)
+		if queryErr != nil {
+			return processed, updated, queryErr
+		}
+
+		batch := make([]rowItem, 0, batchSize)
+		for rows.Next() {
+			var item rowItem
+			if scanErr := rows.Scan(&item.id, &item.rawCreds); scanErr != nil {
+				_ = rows.Close()
+				return processed, updated, scanErr
+			}
+			batch = append(batch, item)
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			_ = rows.Close()
+			return processed, updated, rowsErr
+		}
+		if closeErr := rows.Close(); closeErr != nil {
+			return processed, updated, closeErr
+		}
+		if len(batch) == 0 {
+			break
+		}
+
+		for _, item := range batch {
+			afterID = item.id
+			processed++
+			creds, unmarshalErr := unmarshalCredentialsJSON(item.rawCreds)
+			if unmarshalErr != nil {
+				return processed, updated, fmt.Errorf("unmarshal account %d credentials: %w", item.id, unmarshalErr)
+			}
+			if len(creds) == 0 {
+				continue
+			}
+			encCreds, changed, encErr := r.credentialEncryptor.EncryptCredentialMap(ctx, item.id, creds)
+			if encErr != nil {
+				return processed, updated, fmt.Errorf("encrypt account %d credentials: %w", item.id, encErr)
+			}
+			if !changed {
+				continue
+			}
+			encJSON, marshalErr := json.Marshal(normalizeJSONMap(encCreds))
+			if marshalErr != nil {
+				return processed, updated, fmt.Errorf("marshal account %d encrypted credentials: %w", item.id, marshalErr)
+			}
+			res, execErr := r.sql.ExecContext(ctx, `
+				UPDATE accounts
+				SET credentials = $1::jsonb, updated_at = NOW()
+				WHERE id = $2 AND deleted_at IS NULL AND credentials = $3::jsonb
+			`, string(encJSON), item.id, string(item.rawCreds))
+			if execErr != nil {
+				return processed, updated, fmt.Errorf("update account %d credentials: %w", item.id, execErr)
+			}
+			if n, raErr := res.RowsAffected(); raErr == nil && n > 0 {
+				updated++
+			}
+		}
+		if len(batch) < batchSize {
+			break
+		}
+	}
+	return processed, updated, nil
 }
 
 // redisForceRefreshCooldownStore implements service.ForceRefreshCooldownStore

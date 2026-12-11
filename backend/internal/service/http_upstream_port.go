@@ -5,8 +5,21 @@ import (
 	"errors"
 	"net/http"
 	"sync/atomic"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+)
+
+const (
+	// UpstreamClientEvictionReasonLimitReached indicates a client was evicted
+	// (or creation rejected) because the pool reached max_upstream_clients.
+	UpstreamClientEvictionReasonLimitReached = "limit_reached"
+	// UpstreamClientEvictionReasonIdleEvicted indicates a client was evicted
+	// after exceeding client_idle_ttl_seconds without in-flight requests.
+	UpstreamClientEvictionReasonIdleEvicted = "idle_evicted"
+	// UpstreamClientEvictionReasonAccountEvicted indicates a client was
+	// explicitly evicted for an account (e.g. proxy change or account cleanup).
+	UpstreamClientEvictionReasonAccountEvicted = "account_evicted"
 )
 
 // ErrDirectEgressBlocked is returned when a request marked with
@@ -22,8 +35,11 @@ type egressCallerInfo struct {
 }
 
 var (
-	directEgressBlockedHook   atomic.Pointer[func(platform, caller string)]
-	upstreamClientEvictedHook atomic.Pointer[func(accountID int64, evicted int)]
+	directEgressBlockedHook          atomic.Pointer[func(platform, caller string)]
+	upstreamClientEvictedHook        atomic.Pointer[func(accountID int64, evicted int)]
+	upstreamClientPoolSizeHook       atomic.Pointer[func(isolationMode string, size int)]
+	upstreamClientEvictionReasonHook atomic.Pointer[func(reason string, delta int)]
+	upstreamRequestDurationHook      atomic.Pointer[func(platform, modelBucket string, statusCode int, d time.Duration)]
 )
 
 // WithStrictProxyRequired marks ctx so that HTTPUpstream.Do and DoWithTLS
@@ -103,6 +119,66 @@ func SetUpstreamClientEvictedHook(fn func(accountID int64, evicted int)) {
 func NotifyUpstreamClientEvicted(accountID int64, evicted int) {
 	if fnPtr := upstreamClientEvictedHook.Load(); fnPtr != nil && *fnPtr != nil {
 		(*fnPtr)(accountID, evicted)
+	}
+}
+
+// SetUpstreamClientPoolSizeHook registers an optional callback invoked whenever
+// the cached egress HTTP client pool size changes for an isolation mode.
+// Passing nil clears it.
+func SetUpstreamClientPoolSizeHook(fn func(isolationMode string, size int)) {
+	if fn == nil {
+		upstreamClientPoolSizeHook.Store(nil)
+		return
+	}
+	f := fn
+	upstreamClientPoolSizeHook.Store(&f)
+}
+
+// NotifyUpstreamClientPoolSize invokes the registered pool-size hook if any.
+func NotifyUpstreamClientPoolSize(isolationMode string, size int) {
+	if fnPtr := upstreamClientPoolSizeHook.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)(isolationMode, size)
+	}
+}
+
+// SetUpstreamClientEvictionReasonHook registers an optional callback invoked
+// whenever egress HTTP clients are evicted or rejected due to pool limits/idle TTL.
+// Passing nil clears it.
+func SetUpstreamClientEvictionReasonHook(fn func(reason string, delta int)) {
+	if fn == nil {
+		upstreamClientEvictionReasonHook.Store(nil)
+		return
+	}
+	f := fn
+	upstreamClientEvictionReasonHook.Store(&f)
+}
+
+// NotifyUpstreamClientEvictionReason invokes the registered eviction-reason hook if any.
+func NotifyUpstreamClientEvictionReason(reason string, delta int) {
+	if delta <= 0 {
+		return
+	}
+	if fnPtr := upstreamClientEvictionReasonHook.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)(reason, delta)
+	}
+}
+
+// SetUpstreamRequestDurationHook registers an optional callback invoked after
+// each upstream gateway attempt to observe request latency with low-cardinality
+// labels (platform, model_bucket, status_class). Passing nil clears it.
+func SetUpstreamRequestDurationHook(fn func(platform, modelBucket string, statusCode int, d time.Duration)) {
+	if fn == nil {
+		upstreamRequestDurationHook.Store(nil)
+		return
+	}
+	f := fn
+	upstreamRequestDurationHook.Store(&f)
+}
+
+// NotifyUpstreamRequestDuration invokes the registered upstream-request-duration hook if any.
+func NotifyUpstreamRequestDuration(platform, modelBucket string, statusCode int, d time.Duration) {
+	if fnPtr := upstreamRequestDurationHook.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)(platform, modelBucket, statusCode, d)
 	}
 }
 

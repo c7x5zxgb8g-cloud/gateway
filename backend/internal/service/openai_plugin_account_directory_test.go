@@ -105,6 +105,9 @@ func TestAccountReadableSnapshot_DenylistTripwire(t *testing.T) {
 		"TempUnschedulableUntil": {}, "TempUnschedulableReason": {},
 		"SessionWindowStart": {}, "SessionWindowEnd": {}, "SessionWindowStatus": {},
 		"ParentAccountID": {}, "QuotaDimension": {}, "GroupIDs": {},
+		"LifecycleState": {}, "HealthScore": {}, "ConsecutiveFailures": {},
+		"StateChangedAt": {}, "WarmupUntil": {}, "QuarantineReason": {},
+		"OAuthExpiresAt": {},
 	}
 	tp := reflect.TypeOf(Account{})
 	for i := 0; i < tp.NumField(); i++ {

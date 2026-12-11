@@ -4,9 +4,11 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	_ "embed"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -15,10 +17,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/ent"
 	_ "github.com/Wei-Shaw/sub2api/ent/runtime"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/setup"
 	"github.com/Wei-Shaw/sub2api/internal/web"
@@ -59,6 +63,8 @@ func main() {
 	// Parse command line flags
 	setupMode := flag.Bool("setup", false, "Run setup wizard in CLI mode")
 	showVersion := flag.Bool("version", false, "Show version information")
+	backfillCredEncryption := flag.Bool("backfill-credential-encryption", false, "Encrypt legacy plaintext account credentials and proxy passwords in place (idempotent)")
+	backfillBatchSize := flag.Int("backfill-batch-size", 500, "Batch size for -backfill-credential-encryption")
 	flag.Parse()
 
 	if *showVersion {
@@ -70,6 +76,14 @@ func main() {
 	if *setupMode {
 		if err := setup.RunCLI(); err != nil {
 			log.Fatalf("Setup failed: %v", err)
+		}
+		return
+	}
+
+	// Idempotent Phase-2 credential envelope encryption backfill CLI mode
+	if *backfillCredEncryption {
+		if err := runCredentialEncryptionBackfillCLI(*backfillBatchSize); err != nil {
+			log.Fatalf("Credential encryption backfill failed: %v", err)
 		}
 		return
 	}
@@ -177,6 +191,18 @@ func runMainServer() {
 			}
 		}()
 	}
+	if app.PoolMetricsCollector != nil {
+		app.PoolMetricsCollector.Start(context.Background())
+	}
+
+	if app.MetricsServer != nil && app.MetricsServer.Server != nil {
+		go func() {
+			if err := app.MetricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("Internal metrics server error on %s: %v", app.MetricsServer.Addr(), err)
+			}
+		}()
+		log.Printf("Internal metrics server started on %s", app.MetricsServer.Addr())
+	}
 
 	// 启动服务器
 	go func() {
@@ -200,6 +226,108 @@ func runMainServer() {
 	if err := app.Server.Shutdown(ctx); err != nil {
 		log.Printf("Server forced to shutdown: %v", err)
 	}
+	if app.MetricsServer != nil && app.MetricsServer.Server != nil {
+		if err := app.MetricsServer.Shutdown(ctx); err != nil {
+			log.Printf("Internal metrics server forced to shutdown: %v", err)
+		}
+	}
 
 	log.Println("Server exited")
+}
+
+// CredentialBackfillResult summarizes the counts processed and encrypted by
+// runCredentialEncryptionBackfill.
+type CredentialBackfillResult struct {
+	AccountsProcessed int
+	AccountsUpdated   int
+	ProxiesProcessed  int
+	ProxiesUpdated    int
+}
+
+type accountCredentialBackfiller interface {
+	BackfillEncryptedCredentials(ctx context.Context, batchSize int) (processed int, updated int, err error)
+}
+
+type proxyPasswordBackfiller interface {
+	BackfillEncryptedPasswords(ctx context.Context, batchSize int) (processed int, updated int, err error)
+}
+
+func runCredentialEncryptionBackfillCLI(batchSize int) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	if err := logger.Init(logger.OptionsFromConfig(cfg.Log)); err != nil {
+		return fmt.Errorf("init logger: %w", err)
+	}
+	entClient, db, err := repository.InitEnt(cfg)
+	if err != nil {
+		return fmt.Errorf("init database: %w", err)
+	}
+	defer func() {
+		if closeErr := entClient.Close(); closeErr != nil {
+			log.Printf("Warning: failed to close ent client after backfill: %v", closeErr)
+		}
+	}()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	_, err = runCredentialEncryptionBackfill(ctx, cfg, db, entClient, batchSize)
+	return err
+}
+
+func runCredentialEncryptionBackfill(
+	ctx context.Context,
+	cfg *config.Config,
+	db *sql.DB,
+	entClient *ent.Client,
+	batchSize int,
+) (CredentialBackfillResult, error) {
+	var res CredentialBackfillResult
+	if cfg == nil || !cfg.Security.CredentialEncryption.Enabled {
+		return res, errors.New("credential encryption is disabled: set security.credential_encryption.enabled=true before running backfill")
+	}
+	if batchSize <= 0 {
+		batchSize = 500
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	enc, err := repository.ProvideCredentialEnvelopeEncryptor(cfg)
+	if err != nil {
+		return res, fmt.Errorf("init credential envelope encryptor: %w", err)
+	}
+	if enc == nil {
+		return res, errors.New("credential envelope encryptor is nil despite credential encryption being enabled")
+	}
+	defer func() {
+		if closeErr := enc.Close(); closeErr != nil {
+			log.Printf("Warning: failed to close credential envelope encryptor: %v", closeErr)
+		}
+	}()
+
+	accountRepo, ok := repository.ProvideAccountRepository(entClient, db, nil, enc).(accountCredentialBackfiller)
+	if !ok {
+		return res, errors.New("account repository does not support credential encryption backfill")
+	}
+	proxyRepo, ok := repository.ProvideProxyRepository(entClient, db, enc).(proxyPasswordBackfiller)
+	if !ok {
+		return res, errors.New("proxy repository does not support password encryption backfill")
+	}
+
+	res.AccountsProcessed, res.AccountsUpdated, err = accountRepo.BackfillEncryptedCredentials(ctx, batchSize)
+	if err != nil {
+		return res, fmt.Errorf("backfill account credentials (processed=%d updated=%d): %w", res.AccountsProcessed, res.AccountsUpdated, err)
+	}
+	log.Printf("[Backfill] accounts credentials: processed=%d updated=%d", res.AccountsProcessed, res.AccountsUpdated)
+
+	res.ProxiesProcessed, res.ProxiesUpdated, err = proxyRepo.BackfillEncryptedPasswords(ctx, batchSize)
+	if err != nil {
+		return res, fmt.Errorf("backfill proxy passwords (processed=%d updated=%d): %w", res.ProxiesProcessed, res.ProxiesUpdated, err)
+	}
+	log.Printf("[Backfill] proxies passwords: processed=%d updated=%d", res.ProxiesProcessed, res.ProxiesUpdated)
+
+	return res, nil
 }

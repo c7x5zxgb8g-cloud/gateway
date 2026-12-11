@@ -1,0 +1,192 @@
+# =============================================================================
+# Sub2API Antigravity 500+ Account Pool — Prometheus Alerting Rules & Runbook
+# =============================================================================
+# Load this file from prometheus.yml:
+#   rule_files:
+#     - "/etc/prometheus/rules/sub2api-pool-alerts.yml"
+#
+# Scrape security:
+#   Expose /metrics on a dedicated internal listener (metrics.listen_addr, e.g.
+#   127.0.0.1:9090) or protect /metrics on the main HTTP server with
+#   metrics.token / METRICS_TOKEN (Authorization: Bearer <token>).
+#
+# Low-cardinality label contract (NEVER attach account_id, email, or proxy_url):
+#   - sub2api_egress_blocked_direct_total{platform, caller}
+#   - sub2api_proxy_asn_breaker_open{asn, subnet_cidr}
+#   - sub2api_pool_healthy_ratio{platform}
+#   - sub2api_account_ban_events_total{platform, asn, ban_type}
+#   - sub2api_credential_crypto_errors_total{op, key_version}
+#   - sub2api_egress_client_evictions_total{reason}
+# =============================================================================
+
+groups:
+  - name: sub2api_antigravity_pool_alerts
+    interval: 30s
+    rules:
+      # -----------------------------------------------------------------------
+      # P0 Alerts (Critical — Immediate Page)
+      # -----------------------------------------------------------------------
+      - alert: Sub2APIDirectEgressBlocked
+        expr: increase(sub2api_egress_blocked_direct_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          priority: P0
+          component: egress
+        annotations:
+          summary: >-
+            Direct egress blocked on strict-proxy platform {{ $labels.platform }}
+            (caller={{ $labels.caller }})
+          description: >-
+            Sub2API blocked {{ $value | printf "%.0f" }} attempted direct outbound
+            request(s) in the last 5m for platform={{ $labels.platform }} from
+            caller={{ $labels.caller }}. Fail-closed proxy isolation prevented
+            origin IP leakage, but an account is missing a proxy binding or a
+            caller omitted proxy resolution.
+          runbook: >-
+            1) Inspect backend logs filtered by ErrDirectEgressBlocked,
+            platform={{ $labels.platform }}, and caller={{ $labels.caller }} to
+            identify the offending account or background worker.
+            2) Verify all active accounts on gateway.strict_proxy_platforms have
+            a valid 1:1 proxy_id bound and enabled.
+            3) Confirm network-layer egress isolation (Kubernetes NetworkPolicy
+            or host iptables REJECT on direct TCP/443) remains enforced per
+            docs/deployment-egress-isolation.md.
+
+      - alert: Sub2APIProxyASNBreakerOpen
+        expr: sub2api_proxy_asn_breaker_open == 1
+        for: 0m
+        labels:
+          severity: critical
+          priority: P0
+          component: risk_control
+        annotations:
+          summary: >-
+            Proxy ASN/subnet circuit breaker OPEN for asn={{ $labels.asn }}
+            subnet={{ $labels.subnet_cidr }}
+          description: >-
+            The ASN/subnet blast-radius circuit breaker is open
+            (sub2api_proxy_asn_breaker_open == 1) for asn={{ $labels.asn }},
+            subnet_cidr={{ $labels.subnet_cidr }}. Multiple distinct accounts
+            suffered upstream bans within the 15m sliding window; affected
+            proxies and bound accounts have been quarantined and their egress
+            clients evicted.
+          runbook: >-
+            1) Check Redis sliding-window ban keys
+            sub2api:risk:ban_win:asn:{{ $labels.asn }} and
+            sub2api:risk:ban_win:subnet:{{ $labels.subnet_cidr }} to assess
+            blast radius.
+            2) Audit quarantined proxies and accounts tagged with
+            asn_blast_radius_breaker; do NOT re-enable the flagged subnet until
+            upstream risk subsides.
+            3) Rebind unaffected accounts to clean static proxies on an
+            independent ASN/subnet, verify healthy ratio recovery, and monitor
+            sub2api_account_ban_events_total.
+
+      - alert: Sub2APIPoolHealthyRatioLow
+        expr: sub2api_pool_healthy_ratio{platform="antigravity"} < 0.5
+        for: 5m
+        labels:
+          severity: critical
+          priority: P0
+          component: scheduling_pool
+        annotations:
+          summary: >-
+            Antigravity account pool healthy ratio below 50%
+            ({{ $value | humanizePercentage }})
+          description: >-
+            Healthy account ratio for platform={{ $labels.platform }} has
+            remained below 0.50 (current: {{ $value | humanizePercentage }}) for
+            more than 5m. Pool capacity is severely degraded and user requests
+            face elevated failover latency or exhaustion.
+          runbook: >-
+            1) Break down account FSM states (active, cooling, degraded,
+            quarantined, suspended) and Redis per-model cooldown buckets
+            (ag:cd:*) for platform={{ $labels.platform }}.
+            2) Correlate with Sub2APIProxyASNBreakerOpen,
+            Sub2APIAccountBanSpike, OAuth token refresh failures, and upstream
+            429/403/529 spikes.
+            3) Replenish healthy accounts/clean proxies or adjust traffic
+            routing/concurrency caps until sub2api_pool_healthy_ratio recovers
+            above 0.50.
+
+      # -----------------------------------------------------------------------
+      # P1 Alerts (Warning — Urgent Investigation)
+      # -----------------------------------------------------------------------
+      - alert: Sub2APIAccountBanSpike
+        expr: increase(sub2api_account_ban_events_total[15m]) >= 5
+        for: 0m
+        labels:
+          severity: warning
+          priority: P1
+          component: risk_control
+        annotations:
+          summary: >-
+            Account ban spike on platform={{ $labels.platform }}
+            (asn={{ $labels.asn }})
+          description: >-
+            {{ $value | printf "%.0f" }} upstream account ban event(s)
+            (TOS_VIOLATION / VALIDATION_REQUIRED) occurred within 15m for
+            platform={{ $labels.platform }}, asn={{ $labels.asn }}
+            (ban_type={{ $labels.ban_type }}).
+          runbook: >-
+            1) Correlate asn={{ $labels.asn }} against
+            sub2api_proxy_asn_breaker_open to check whether a specific ISP or
+            /24 subnet is tainted.
+            2) Inspect recent changes in proxy assignments, TLS fingerprint
+            profiles, upstream protocol headers, or burst traffic patterns on
+            platform={{ $labels.platform }}.
+            3) Proactively drain suspect proxies/ASNs before the blast radius
+            degrades sub2api_pool_healthy_ratio below 0.50.
+
+      - alert: Sub2APICredentialCryptoErrors
+        expr: increase(sub2api_credential_crypto_errors_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          priority: P1
+          component: credential_security
+        annotations:
+          summary: >-
+            Credential envelope crypto errors (op={{ $labels.op }},
+            key_version={{ $labels.key_version }})
+          description: >-
+            {{ $value | printf "%.0f" }} credential envelope encryption or
+            decryption error(s) occurred in the last 5m for op={{ $labels.op }}
+            and key_version={{ $labels.key_version }}.
+          runbook: >-
+            1) Verify security.credential_encryption KEK availability and
+            key_version={{ $labels.key_version }} presence in the configured
+            provider (env/file/aws_kms/gcp_kms/vault).
+            2) Check backend logs for op={{ $labels.op }} errors (GCM auth / AAD
+            mismatch, DEK wrap/unwrap failure, or ErrPlaintextRejected during
+            Phase 3 reject_plaintext_on_read rollout) without exposing plaintext.
+            3) During key rotation, ensure previous KEK versions remain loaded
+            for decryption until all account credentials and proxy passwords are
+            re-encrypted under active_key_id.
+
+      - alert: Sub2APIEgressClientEvictionsLimitReached
+        expr: increase(sub2api_egress_client_evictions_total{reason="limit_reached"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          priority: P1
+          component: egress
+        annotations:
+          summary: >-
+            Egress client pool evicting clients at max_upstream_clients limit
+          description: >-
+            {{ $value | printf "%.0f" }} cached egress HTTP client(s) were
+            evicted with reason="limit_reached" in the last 5m. Evictions under
+            account_proxy isolation force repeated TLS/proxy handshakes and can
+            degrade upstream tail latency.
+          runbook: >-
+            1) Compare active account x proxy combinations against
+            gateway.max_upstream_clients (env: GATEWAY_MAX_UPSTREAM_CLIENTS);
+            size it well above active pool size (recommended >= 5000 for 500+
+            accounts).
+            2) Review gateway.client_idle_ttl_seconds,
+            gateway.max_idle_conns_per_host, and host file descriptor limits
+            (ulimit -n) before raising the client pool cap.
+            3) Verify stale or quarantined account clients are being evicted
+            cleanly on quarantine/proxy rotation.
