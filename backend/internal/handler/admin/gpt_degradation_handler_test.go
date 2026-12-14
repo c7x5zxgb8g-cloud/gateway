@@ -229,7 +229,11 @@ func TestGPTDegradationHandler_All6Endpoints(t *testing.T) {
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
 		require.Equal(t, 0, env.Code)
 		require.False(t, env.Data.Enabled)
-		require.Equal(t, "gpt-5.4", env.Data.ProbeModel)
+		require.Equal(t, "gpt-6.1-sol", env.Data.ProbeModel)
+		require.Equal(t, "medium", env.Data.ProbeReasoningEffort)
+		require.Equal(t, service.GPTDegradationChallengeModeBank, env.Data.ChallengeMode)
+		require.Len(t, env.Data.Challenges, 1)
+		require.Equal(t, "21", env.Data.Challenges[0].ExpectedAnswer)
 		require.True(t, env.Data.RequireTargetUltrafast)
 	})
 

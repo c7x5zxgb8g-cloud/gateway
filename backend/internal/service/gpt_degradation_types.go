@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -53,24 +54,58 @@ const (
 )
 
 const (
-	defaultGPTDegradationProbeModel         = "gpt-5.4"
-	defaultGPTDegradationReasoningEffort    = "high"
-	defaultGPTDegradationIntervalMinutes    = 180
-	minGPTDegradationIntervalMinutes        = 15
-	defaultGPTDegradationConcurrency        = 8
-	minGPTDegradationConcurrency            = 1
-	maxGPTDegradationConcurrency            = 32
-	defaultGPTDegradationTimeoutSeconds     = 60
-	minGPTDegradationTimeoutSeconds         = 10
-	maxGPTDegradationTimeoutSeconds         = 180
-	defaultGPTDegradationMinReasoningTokens = 600
-	defaultGPTDegradationThreshold          = 2
-	minGPTDegradationThreshold              = 1
-	maxGPTDegradationThreshold              = 10
-	defaultGPTDegradationPassiveMinInput    = 2000
-	defaultGPTDegradationPassiveStreak      = 3
-	defaultGPTDegradationCooldownMinutes    = 30
+	// GPTDegradationChallengeModeBank uses the configured challenge bank (defaulting
+	// to the community-proven candy-pairing benchmark).
+	GPTDegradationChallengeModeBank = "bank"
+	// GPTDegradationChallengeModeRandomized uses the parameterized multi-family
+	// random discrete-math challenge generator.
+	GPTDegradationChallengeModeRandomized = "randomized"
+
+	// GPTDegradationMatchModeStandaloneInt matches the expected answer as an
+	// isolated integer token not immediately preceded or followed by an ASCII digit.
+	GPTDegradationMatchModeStandaloneInt = "standalone_int"
+	// GPTDegradationMatchModeExact matches the normalized response text exactly.
+	GPTDegradationMatchModeExact = "exact"
+	// GPTDegradationMatchModeContains matches when the normalized response contains expected_answer.
+	GPTDegradationMatchModeContains = "contains"
+	// GPTDegradationMatchModeRegex matches expected_answer as a Go regular expression.
+	GPTDegradationMatchModeRegex = "regex"
+
+	maxGPTDegradationChallenges = 100
 )
+
+const (
+	defaultGPTDegradationProbeModel                = "gpt-6.1-sol"
+	defaultGPTDegradationReasoningEffort           = "medium"
+	defaultGPTDegradationChallengeMode             = GPTDegradationChallengeModeBank
+	defaultGPTDegradationIntervalMinutes           = 180
+	minGPTDegradationIntervalMinutes               = 15
+	defaultGPTDegradationConcurrency               = 8
+	minGPTDegradationConcurrency                   = 1
+	maxGPTDegradationConcurrency                   = 32
+	defaultGPTDegradationTimeoutSeconds            = 60
+	minGPTDegradationTimeoutSeconds                = 10
+	maxGPTDegradationTimeoutSeconds                = 180
+	defaultGPTDegradationMinReasoningTokens        = 0
+	defaultGPTDegradationPassiveMinReasoningTokens = 600
+	defaultGPTDegradationThreshold                 = 2
+	minGPTDegradationThreshold                     = 1
+	maxGPTDegradationThreshold                     = 10
+	defaultGPTDegradationPassiveMinInput           = 2000
+	defaultGPTDegradationPassiveStreak             = 3
+	defaultGPTDegradationCooldownMinutes           = 30
+)
+
+// GPTDegradationChallengeItem defines a single configurable probe challenge in
+// GPTDegradationConfig.Challenges.
+type GPTDegradationChallengeItem struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Prompt         string `json:"prompt"`
+	ExpectedAnswer string `json:"expected_answer"`
+	MatchMode      string `json:"match_mode"`
+	Enabled        bool   `json:"enabled"`
+}
 
 var (
 	// ErrGPTDegradationNotConfigured indicates required dependencies are missing.
@@ -93,21 +128,23 @@ var (
 // and one-way migration target group mappings for ChatGPT OAuth degradation
 // detection.
 type GPTDegradationConfig struct {
-	Enabled                        bool            `json:"enabled"`
-	GroupMappings                  map[int64]int64 `json:"group_mappings"`
-	DefaultDegradedGroupID         int64           `json:"default_degraded_group_id"`
-	ProbeModel                     string          `json:"probe_model"`
-	ProbeReasoningEffort           string          `json:"probe_reasoning_effort"`
-	ProbeIntervalMinutes           int             `json:"probe_interval_minutes"`
-	ProbeConcurrency               int             `json:"probe_concurrency"`
-	ProbeTimeoutSeconds            int             `json:"probe_timeout_seconds"`
-	MinReasoningTokens             int             `json:"min_reasoning_tokens"`
-	DegradeThreshold               int             `json:"degrade_threshold"`
-	PassiveTriggerEnabled          bool            `json:"passive_trigger_enabled"`
-	PassiveTriggerMinInputTokens   int             `json:"passive_trigger_min_input_tokens"`
-	PassiveTriggerStreak           int             `json:"passive_trigger_streak"`
-	PerAccountProbeCooldownMinutes int             `json:"per_account_probe_cooldown_minutes"`
-	RequireTargetUltrafast         bool            `json:"require_target_ultrafast"`
+	Enabled                        bool                          `json:"enabled"`
+	GroupMappings                  map[int64]int64               `json:"group_mappings"`
+	DefaultDegradedGroupID         int64                         `json:"default_degraded_group_id"`
+	ProbeModel                     string                        `json:"probe_model"`
+	ProbeReasoningEffort           string                        `json:"probe_reasoning_effort"`
+	ChallengeMode                  string                        `json:"challenge_mode"`
+	Challenges                     []GPTDegradationChallengeItem `json:"challenges,omitempty"`
+	ProbeIntervalMinutes           int                           `json:"probe_interval_minutes"`
+	ProbeConcurrency               int                           `json:"probe_concurrency"`
+	ProbeTimeoutSeconds            int                           `json:"probe_timeout_seconds"`
+	MinReasoningTokens             int                           `json:"min_reasoning_tokens"`
+	DegradeThreshold               int                           `json:"degrade_threshold"`
+	PassiveTriggerEnabled          bool                          `json:"passive_trigger_enabled"`
+	PassiveTriggerMinInputTokens   int                           `json:"passive_trigger_min_input_tokens"`
+	PassiveTriggerStreak           int                           `json:"passive_trigger_streak"`
+	PerAccountProbeCooldownMinutes int                           `json:"per_account_probe_cooldown_minutes"`
+	RequireTargetUltrafast         bool                          `json:"require_target_ultrafast"`
 }
 
 // DefaultGPTDegradationConfig returns safe production defaults. Detection starts
@@ -119,6 +156,8 @@ func DefaultGPTDegradationConfig() *GPTDegradationConfig {
 		DefaultDegradedGroupID:         0,
 		ProbeModel:                     defaultGPTDegradationProbeModel,
 		ProbeReasoningEffort:           defaultGPTDegradationReasoningEffort,
+		ChallengeMode:                  defaultGPTDegradationChallengeMode,
+		Challenges:                     DefaultGPTDegradationChallenges(),
 		ProbeIntervalMinutes:           defaultGPTDegradationIntervalMinutes,
 		ProbeConcurrency:               defaultGPTDegradationConcurrency,
 		ProbeTimeoutSeconds:            defaultGPTDegradationTimeoutSeconds,
@@ -142,6 +181,10 @@ func (c *GPTDegradationConfig) Clone() *GPTDegradationConfig {
 	for k, v := range c.GroupMappings {
 		cp.GroupMappings[k] = v
 	}
+	if c.Challenges != nil {
+		cp.Challenges = make([]GPTDegradationChallengeItem, len(c.Challenges))
+		copy(cp.Challenges, c.Challenges)
+	}
 	return &cp
 }
 
@@ -162,9 +205,33 @@ func (c *GPTDegradationConfig) Normalize() *GPTDegradationConfig {
 
 	c.ProbeReasoningEffort = strings.ToLower(strings.TrimSpace(c.ProbeReasoningEffort))
 	switch c.ProbeReasoningEffort {
-	case "medium", "high", "xhigh":
+	case "low", "medium", "high", "xhigh", "max", "ultra":
 	default:
 		c.ProbeReasoningEffort = defaultGPTDegradationReasoningEffort
+	}
+
+	c.ChallengeMode = strings.ToLower(strings.TrimSpace(c.ChallengeMode))
+	switch c.ChallengeMode {
+	case GPTDegradationChallengeModeBank, GPTDegradationChallengeModeRandomized:
+	default:
+		c.ChallengeMode = defaultGPTDegradationChallengeMode
+	}
+
+	for i := range c.Challenges {
+		c.Challenges[i].ID = strings.TrimSpace(c.Challenges[i].ID)
+		c.Challenges[i].Name = strings.TrimSpace(c.Challenges[i].Name)
+		c.Challenges[i].Prompt = strings.TrimSpace(c.Challenges[i].Prompt)
+		c.Challenges[i].ExpectedAnswer = strings.TrimSpace(c.Challenges[i].ExpectedAnswer)
+		c.Challenges[i].MatchMode = strings.ToLower(strings.TrimSpace(c.Challenges[i].MatchMode))
+		if c.Challenges[i].MatchMode == "" {
+			c.Challenges[i].MatchMode = GPTDegradationMatchModeStandaloneInt
+		}
+		if c.Challenges[i].ID == "" {
+			c.Challenges[i].ID = fmt.Sprintf("challenge_%d", i+1)
+		}
+	}
+	if c.ChallengeMode == GPTDegradationChallengeModeBank && len(c.Challenges) == 0 {
+		c.Challenges = DefaultGPTDegradationChallenges()
 	}
 
 	if c.ProbeIntervalMinutes <= 0 {
@@ -224,9 +291,51 @@ func (c *GPTDegradationConfig) Validate() error {
 		return errors.New("probe_model must not be empty")
 	}
 	switch strings.ToLower(strings.TrimSpace(c.ProbeReasoningEffort)) {
-	case "medium", "high", "xhigh":
+	case "low", "medium", "high", "xhigh", "max", "ultra":
 	default:
-		return fmt.Errorf("probe_reasoning_effort %q must be one of medium, high, xhigh", c.ProbeReasoningEffort)
+		return fmt.Errorf("probe_reasoning_effort %q must be one of low, medium, high, xhigh, max, ultra", c.ProbeReasoningEffort)
+	}
+	challengeMode := strings.ToLower(strings.TrimSpace(c.ChallengeMode))
+	if challengeMode == "" {
+		challengeMode = defaultGPTDegradationChallengeMode
+	}
+	switch challengeMode {
+	case GPTDegradationChallengeModeBank, GPTDegradationChallengeModeRandomized:
+	default:
+		return fmt.Errorf("challenge_mode %q must be one of bank, randomized", c.ChallengeMode)
+	}
+	if len(c.Challenges) > maxGPTDegradationChallenges {
+		return fmt.Errorf("challenges count %d exceeds maximum %d", len(c.Challenges), maxGPTDegradationChallenges)
+	}
+	enabledChallenges := 0
+	for i, item := range c.Challenges {
+		matchMode := strings.ToLower(strings.TrimSpace(item.MatchMode))
+		if matchMode == "" {
+			matchMode = GPTDegradationMatchModeStandaloneInt
+		}
+		switch matchMode {
+		case GPTDegradationMatchModeStandaloneInt, GPTDegradationMatchModeExact, GPTDegradationMatchModeContains, GPTDegradationMatchModeRegex:
+		default:
+			return fmt.Errorf("challenges[%d].match_mode %q must be one of standalone_int, exact, contains, regex", i, item.MatchMode)
+		}
+		if matchMode == GPTDegradationMatchModeRegex && strings.TrimSpace(item.ExpectedAnswer) != "" {
+			if _, err := regexp.Compile(strings.TrimSpace(item.ExpectedAnswer)); err != nil {
+				return fmt.Errorf("challenges[%d].expected_answer invalid regex: %w", i, err)
+			}
+		}
+		if !item.Enabled {
+			continue
+		}
+		enabledChallenges++
+		if strings.TrimSpace(item.Prompt) == "" {
+			return fmt.Errorf("challenges[%d].prompt must not be empty when enabled", i)
+		}
+		if strings.TrimSpace(item.ExpectedAnswer) == "" {
+			return fmt.Errorf("challenges[%d].expected_answer must not be empty when enabled", i)
+		}
+	}
+	if challengeMode == GPTDegradationChallengeModeBank && enabledChallenges == 0 {
+		return errors.New("at least one challenge must be enabled when challenge_mode is bank")
 	}
 	if c.ProbeIntervalMinutes < minGPTDegradationIntervalMinutes {
 		return fmt.Errorf("probe_interval_minutes must be >= %d", minGPTDegradationIntervalMinutes)
@@ -285,6 +394,7 @@ func ParseGPTDegradationConfig(raw string) (*GPTDegradationConfig, error) {
 	}
 	cfg.ProbeModel = strings.TrimSpace(cfg.ProbeModel)
 	cfg.ProbeReasoningEffort = strings.ToLower(strings.TrimSpace(cfg.ProbeReasoningEffort))
+	cfg.ChallengeMode = strings.ToLower(strings.TrimSpace(cfg.ChallengeMode))
 	return cfg, nil
 }
 
@@ -439,7 +549,7 @@ type GPTDegradationCheckResult struct {
 	Outcome             GPTDegradationProbeOutcome `json:"outcome,omitempty"`
 	AnswerMatched       bool                       `json:"answer_matched"`
 	ReasoningTokens     int                        `json:"reasoning_tokens"`
-	ExpectedAnswer      int64                      `json:"expected_answer,omitempty"`
+	ExpectedAnswer      string                     `json:"expected_answer,omitempty"`
 	ChallengeFamily     string                     `json:"challenge_family,omitempty"`
 	ConsecutiveFailures int                        `json:"consecutive_failures"`
 	State               GPTDegradationState        `json:"state"`

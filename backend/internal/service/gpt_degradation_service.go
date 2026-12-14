@@ -110,6 +110,7 @@ type GPTDegradationService struct {
 	lastSweepAt time.Time
 
 	seedCounter atomic.Int64
+	bankSeq     atomic.Int64
 }
 
 // NewGPTDegradationService constructs a GPTDegradationService.
@@ -552,7 +553,15 @@ func (s *GPTDegradationService) CheckAccount(
 	now := s.now()
 	s.recordProbeAttempt(accountID, now)
 
-	challenge := GenerateGPTDegradationChallenge(s.nextSeed(accountID))
+	var challengeSeq int64
+	if s.seedFunc != nil {
+		challengeSeq = s.seedFunc(accountID)
+	} else if strings.EqualFold(strings.TrimSpace(cfg.ChallengeMode), GPTDegradationChallengeModeRandomized) {
+		challengeSeq = s.nextSeed(accountID)
+	} else {
+		challengeSeq = s.bankSeq.Add(1) - 1
+	}
+	challenge := SelectGPTDegradationChallenge(cfg, challengeSeq)
 	start := s.now()
 	resp, probeErr := s.probeExecutor.ExecuteReasoningProbe(probeCtx, acc, GPTDegradationProbeRequest{
 		Model:           cfg.ProbeModel,
@@ -621,8 +630,9 @@ func (s *GPTDegradationService) CheckAccount(
 	// Failure: fail_answer or fail_reasoning_truncated.
 	newFailures := prevFailures + 1
 	evidence := fmt.Sprintf(
-		"family=%s expected=%d reasoning_tokens=%d min_reasoning_tokens=%d answer_matched=%t model=%s effort=%s",
+		"family=%s id=%s expected=%s reasoning_tokens=%d min_reasoning_tokens=%d answer_matched=%t model=%s effort=%s",
 		challenge.Family,
+		challenge.ID,
 		challenge.ExpectedAnswer,
 		resp.ReasoningTokens,
 		cfg.MinReasoningTokens,
@@ -984,8 +994,9 @@ func (s *GPTDegradationService) ObservePassiveUsage(
 	if inputTokens < cfg.PassiveTriggerMinInputTokens {
 		return
 	}
-	if cfg.MinReasoningTokens <= 0 {
-		return
+	minReasoning := cfg.MinReasoningTokens
+	if minReasoning <= 0 {
+		minReasoning = defaultGPTDegradationPassiveMinReasoningTokens
 	}
 
 	now := s.now()
@@ -993,7 +1004,7 @@ func (s *GPTDegradationService) ObservePassiveUsage(
 
 	shouldTrigger := false
 	s.stateMu.Lock()
-	if reasoningTokens >= cfg.MinReasoningTokens {
+	if reasoningTokens >= minReasoning {
 		delete(s.passiveStreaks, account.ID)
 	} else {
 		s.passiveStreaks[account.ID]++

@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -242,12 +241,18 @@ func makeOpenAIOAuthAccount(id int64, groupIDs []int64, planType string) *Accoun
 func TestGPTDegradationConfig_DefaultsNormalizeValidate(t *testing.T) {
 	def := DefaultGPTDegradationConfig()
 	require.False(t, def.Enabled)
-	require.Equal(t, "gpt-5.4", def.ProbeModel)
-	require.Equal(t, "high", def.ProbeReasoningEffort)
+	require.Equal(t, "gpt-6.1-sol", def.ProbeModel)
+	require.Equal(t, "medium", def.ProbeReasoningEffort)
+	require.Equal(t, GPTDegradationChallengeModeBank, def.ChallengeMode)
+	require.Len(t, def.Challenges, 1)
+	require.Equal(t, GPTDegradationChallengeFamilyCandyPairing, def.Challenges[0].ID)
+	require.Equal(t, "21", def.Challenges[0].ExpectedAnswer)
+	require.Equal(t, GPTDegradationMatchModeStandaloneInt, def.Challenges[0].MatchMode)
+	require.True(t, def.Challenges[0].Enabled)
 	require.Equal(t, 180, def.ProbeIntervalMinutes)
 	require.Equal(t, 8, def.ProbeConcurrency)
 	require.Equal(t, 60, def.ProbeTimeoutSeconds)
-	require.Equal(t, 600, def.MinReasoningTokens)
+	require.Equal(t, 0, def.MinReasoningTokens)
 	require.Equal(t, 2, def.DegradeThreshold)
 	require.True(t, def.PassiveTriggerEnabled)
 	require.Equal(t, 2000, def.PassiveTriggerMinInputTokens)
@@ -256,14 +261,24 @@ func TestGPTDegradationConfig_DefaultsNormalizeValidate(t *testing.T) {
 	require.True(t, def.RequireTargetUltrafast)
 	require.NoError(t, def.Validate())
 
-	// Partial JSON preserves defaults.
+	// Partial JSON preserves defaults including default candy-pairing bank.
 	parsed, err := ParseGPTDegradationConfig(`{"enabled":true,"group_mappings":{"10":99},"probe_model":"gpt-5.4-codex"}`)
 	require.NoError(t, err)
 	require.True(t, parsed.Enabled)
 	require.Equal(t, int64(99), parsed.GroupMappings[10])
 	require.Equal(t, "gpt-5.4-codex", parsed.ProbeModel)
-	require.Equal(t, 600, parsed.MinReasoningTokens)
+	require.Equal(t, "medium", parsed.ProbeReasoningEffort)
+	require.Equal(t, 0, parsed.MinReasoningTokens)
+	require.Len(t, parsed.Challenges, 1)
+	require.Equal(t, "21", parsed.Challenges[0].ExpectedAnswer)
 	require.NoError(t, parsed.Validate())
+
+	// All supported reasoning efforts validate cleanly.
+	for _, effort := range []string{"low", "medium", "high", "xhigh", "max", "ultra"} {
+		c := DefaultGPTDegradationConfig()
+		c.ProbeReasoningEffort = effort
+		require.NoError(t, c.Validate(), "effort=%s", effort)
+	}
 
 	// Enabled without target group fails validation.
 	noTarget := DefaultGPTDegradationConfig()
@@ -277,13 +292,23 @@ func TestGPTDegradationConfig_DefaultsNormalizeValidate(t *testing.T) {
 
 	// Invalid reasoning effort fails validation.
 	badEffort := DefaultGPTDegradationConfig()
-	badEffort.ProbeReasoningEffort = "low"
+	badEffort.ProbeReasoningEffort = "bogus"
 	require.Error(t, badEffort.Validate())
+
+	// Bank mode with empty/disabled challenges or invalid regex fails validation.
+	emptyBank, err := ParseGPTDegradationConfig(`{"challenges":[]}`)
+	require.NoError(t, err)
+	require.Error(t, emptyBank.Validate())
+
+	badRegex, err := ParseGPTDegradationConfig(`{"challenges":[{"id":"r","prompt":"p","expected_answer":"[unclosed","match_mode":"regex","enabled":true}]}`)
+	require.NoError(t, err)
+	require.Error(t, badRegex.Validate())
 
 	// Normalize clamps out-of-range values into safe bounds.
 	wild := &GPTDegradationConfig{
 		ProbeModel:           "  ",
 		ProbeReasoningEffort: "INVALID",
+		ChallengeMode:        "UNKNOWN",
 		ProbeIntervalMinutes: 5,
 		ProbeConcurrency:     999,
 		ProbeTimeoutSeconds:  500,
@@ -292,12 +317,14 @@ func TestGPTDegradationConfig_DefaultsNormalizeValidate(t *testing.T) {
 		PassiveTriggerStreak: 0,
 	}
 	wild.Normalize()
-	require.Equal(t, "gpt-5.4", wild.ProbeModel)
-	require.Equal(t, "high", wild.ProbeReasoningEffort)
+	require.Equal(t, "gpt-6.1-sol", wild.ProbeModel)
+	require.Equal(t, "medium", wild.ProbeReasoningEffort)
+	require.Equal(t, GPTDegradationChallengeModeBank, wild.ChallengeMode)
+	require.Len(t, wild.Challenges, 1)
 	require.Equal(t, 15, wild.ProbeIntervalMinutes)
 	require.Equal(t, 32, wild.ProbeConcurrency)
 	require.Equal(t, 180, wild.ProbeTimeoutSeconds)
-	require.Equal(t, 600, wild.MinReasoningTokens)
+	require.Equal(t, 0, wild.MinReasoningTokens)
 	require.Equal(t, 10, wild.DegradeThreshold)
 	require.Equal(t, 3, wild.PassiveTriggerStreak)
 	require.NoError(t, wild.Validate())
@@ -340,7 +367,7 @@ func TestGPTDegradationRecord_ParseAndRoundTrip(t *testing.T) {
 // clean-room challenge families.
 func TestGPTDegradationChallenges_ExactMathAcross60Seeds(t *testing.T) {
 	familyCounts := map[string]int{}
-	uniqueAnswers := map[string]map[int64]struct{}{
+	uniqueAnswers := map[string]map[string]struct{}{
 		GPTDegradationChallengeFamilyPigeonhole: {},
 		GPTDegradationChallengeFamilyLedger:     {},
 		GPTDegradationChallengeFamilySchedule:   {},
@@ -393,7 +420,7 @@ func TestGPTDegradationChallenges_ExactMathAcross60Seeds(t *testing.T) {
 			require.LessOrEqual(t, maxFailCD, total)
 			require.LessOrEqual(t, maxFailSingle, total)
 
-			expected := int64(max(max(maxFailA, maxFailB), max(maxFailCD, maxFailSingle)) + 1)
+			expected := strconv.FormatInt(int64(max(max(maxFailA, maxFailB), max(maxFailCD, maxFailSingle))+1), 10)
 			require.Equal(t, expected, ch.ExpectedAnswer, "pigeonhole mismatch for seed=%d", seed)
 
 		case GPTDegradationChallengeFamilyLedger:
@@ -444,7 +471,7 @@ func TestGPTDegradationChallenges_ExactMathAcross60Seeds(t *testing.T) {
 				y = y + (x-y)%m5
 				z = z + d5
 			}
-			expected := int64(wX*x + wY*y + wZ*z)
+			expected := strconv.FormatInt(int64(wX*x+wY*y+wZ*z), 10)
 			require.Equal(t, expected, ch.ExpectedAnswer, "ledger mismatch for seed=%d", seed)
 
 		case GPTDegradationChallengeFamilySchedule:
@@ -478,7 +505,7 @@ func TestGPTDegradationChallenges_ExactMathAcross60Seeds(t *testing.T) {
 			f5 := max(f3+lag35, f4) + d5
 			f6 := max(f2+lag26, f4+lag46) + d6Eff
 			f7 := max(f5, max(f6+lag67, f3+lag37)) + d7
-			require.Equal(t, int64(f7), ch.ExpectedAnswer, "schedule mismatch for seed=%d", seed)
+			require.Equal(t, strconv.FormatInt(int64(f7), 10), ch.ExpectedAnswer, "schedule mismatch for seed=%d", seed)
 
 		default:
 			t.Fatalf("unexpected challenge family %q", ch.Family)
@@ -496,7 +523,11 @@ func TestGPTDegradationChallenges_ExactMathAcross60Seeds(t *testing.T) {
 }
 
 func TestEvaluateGPTDegradationProbe(t *testing.T) {
-	ch := GPTDegradationChallenge{ExpectedAnswer: 147}
+	ch := GPTDegradationChallenge{
+		Family:         GPTDegradationChallengeFamilyLedger,
+		ExpectedAnswer: "147",
+		MatchMode:      GPTDegradationMatchModeStandaloneInt,
+	}
 
 	// Exact FINAL_ANSWER + healthy reasoning tokens -> pass.
 	outcome, matched, reason := EvaluateGPTDegradationProbe(ch, &GPTDegradationProbeResponse{
@@ -557,6 +588,73 @@ func TestEvaluateGPTDegradationProbe(t *testing.T) {
 	require.False(t, matched)
 }
 
+func TestCandyPairingBenchmarkAndMatchModes(t *testing.T) {
+	cfg := DefaultGPTDegradationConfig()
+	ch := SelectGPTDegradationChallenge(cfg, 0)
+	require.Equal(t, GPTDegradationChallengeFamilyCandyPairing, ch.ID)
+	require.Equal(t, GPTDegradationChallengeFamilyCandyPairing, ch.Family)
+	require.Equal(t, "21", ch.ExpectedAnswer)
+	require.Equal(t, GPTDegradationMatchModeStandaloneInt, ch.MatchMode)
+	require.Contains(t, ch.Prompt, "苹果味")
+	require.Contains(t, ch.Prompt, "桃子味")
+
+	// Proven community benchmark matching cases (minReasoningTokens=0 disables floor).
+	for _, good := range []string{
+		"21",
+		"经过推导，最少需要取出 **21** 个糖果。",
+		"```\n21\n```",
+		"答案是 ２１ 个",
+		"至少取出`21`颗糖果即可保证。",
+	} {
+		outcome, matched, _ := EvaluateGPTDegradationProbe(ch, &GPTDegradationProbeResponse{
+			OutputText:      good,
+			ReasoningTokens: 120,
+		}, 0)
+		require.Equal(t, GPTDegradationProbeOutcomePass, outcome, "expected pass for %q", good)
+		require.True(t, matched)
+	}
+
+	for _, bad := range []string{
+		"答案是 29",
+		"最少需要 121 个",
+		"至少 210 颗",
+		"",
+	} {
+		outcome, matched, _ := EvaluateGPTDegradationProbe(ch, &GPTDegradationProbeResponse{
+			OutputText:      bad,
+			ReasoningTokens: 900,
+		}, 0)
+		require.Equal(t, GPTDegradationProbeOutcomeFailAnswer, outcome, "expected fail_answer for %q", bad)
+		require.False(t, matched)
+	}
+
+	// exact, contains, regex match modes + round-robin selection over custom bank.
+	customCfg := &GPTDegradationConfig{
+		ChallengeMode: GPTDegradationChallengeModeBank,
+		Challenges: []GPTDegradationChallengeItem{
+			{ID: "c1", Prompt: "p1", ExpectedAnswer: "OK", MatchMode: GPTDegradationMatchModeExact, Enabled: true},
+			{ID: "c2", Prompt: "p2", ExpectedAnswer: "skip", MatchMode: GPTDegradationMatchModeExact, Enabled: false},
+			{ID: "c3", Prompt: "p3", ExpectedAnswer: "apple-peach", MatchMode: GPTDegradationMatchModeContains, Enabled: true},
+			{ID: "c4", Prompt: "p4", ExpectedAnswer: `^ans:\s*\d+$`, MatchMode: GPTDegradationMatchModeRegex, Enabled: true},
+		},
+	}
+	c1 := SelectGPTDegradationChallenge(customCfg, 0)
+	c3 := SelectGPTDegradationChallenge(customCfg, 1)
+	c4 := SelectGPTDegradationChallenge(customCfg, 2)
+	c1Again := SelectGPTDegradationChallenge(customCfg, 3)
+	require.Equal(t, "c1", c1.ID)
+	require.Equal(t, "c3", c3.ID)
+	require.Equal(t, "c4", c4.ID)
+	require.Equal(t, "c1", c1Again.ID)
+
+	oExact, _, _ := EvaluateGPTDegradationProbe(c1, &GPTDegradationProbeResponse{OutputText: "```\nOK\n```"}, 0)
+	require.Equal(t, GPTDegradationProbeOutcomePass, oExact)
+	oContains, _, _ := EvaluateGPTDegradationProbe(c3, &GPTDegradationProbeResponse{OutputText: "pair=**apple-peach**"}, 0)
+	require.Equal(t, GPTDegradationProbeOutcomePass, oContains)
+	oRegex, _, _ := EvaluateGPTDegradationProbe(c4, &GPTDegradationProbeResponse{OutputText: "ans: 42"}, 0)
+	require.Equal(t, GPTDegradationProbeOutcomePass, oRegex)
+}
+
 func TestGPTDegradationService_IneligibleAndTargetGroupValidation(t *testing.T) {
 	store := newFakeGPTDegradationStore()
 	store.putGroup(&Group{ID: 10, Platform: PlatformOpenAI, Status: StatusActive})
@@ -599,18 +697,16 @@ func TestGPTDegradationService_IneligibleAndTargetGroupValidation(t *testing.T) 
 	// Switch mapping to Ultrafast group 100 -> allowed.
 	cfg.GroupMappings[10] = 100
 	exec.handler = func(_ context.Context, _ *Account, _ GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
-		ch := GenerateGPTDegradationChallenge(7)
 		return &GPTDegradationProbeResponse{
-			OutputText:      "FINAL_ANSWER: " + strconv.FormatInt(ch.ExpectedAnswer, 10),
+			OutputText:      "最少取出 21 个糖果。",
 			ReasoningTokens: 900,
-			Model:           "gpt-5.4",
+			Model:           "gpt-6.1-sol",
 		}, nil
 	}
 	svc = NewGPTDegradationService(
 		store, store, store, exec,
 		func(context.Context) *GPTDegradationConfig { return cfg },
 		WithGPTDegradationProxyRateLimit(1000, 100),
-		WithGPTDegradationSeedFunc(func(int64) int64 { return 7 }),
 	)
 	res, err := svc.CheckAccount(context.Background(), 3, GPTDegradationTriggerManual)
 	require.NoError(t, err)
@@ -689,30 +785,26 @@ func TestGPTDegradationService_SuspectThenOneWayMigrationAndManualRestore(t *tes
 
 	baseTime := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	now := baseTime
-	var seedSeq atomic.Int64
-
 	var mode string
 	exec := &fakeGPTProbeExecutor{
 		handler: func(_ context.Context, _ *Account, req GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
-			seed := seedSeq.Load()
-			ch := GenerateGPTDegradationChallenge(seed)
 			switch mode {
 			case "truncated":
-				// Correct answer, but reasoning_tokens truncated to 516 (< 600).
+				// Correct answer ("21"), but reasoning_tokens truncated to 516 (< 600).
 				return &GPTDegradationProbeResponse{
-					OutputText:      "FINAL_ANSWER: " + strconv.FormatInt(ch.ExpectedAnswer, 10),
+					OutputText:      "最少需要取出 21 个糖果。",
 					ReasoningTokens: 516,
 					Model:           req.Model,
 				}, nil
 			case "wrong":
 				return &GPTDegradationProbeResponse{
-					OutputText:      "FINAL_ANSWER: " + strconv.FormatInt(ch.ExpectedAnswer+1, 10),
+					OutputText:      "最少需要取出 29 个糖果。",
 					ReasoningTokens: 900,
 					Model:           req.Model,
 				}, nil
 			default:
 				return &GPTDegradationProbeResponse{
-					OutputText:      "FINAL_ANSWER: " + strconv.FormatInt(ch.ExpectedAnswer, 10),
+					OutputText:      "最少需要取出 21 个糖果。",
 					ReasoningTokens: 1100,
 					Model:           req.Model,
 				}, nil
@@ -726,7 +818,6 @@ func TestGPTDegradationService_SuspectThenOneWayMigrationAndManualRestore(t *tes
 		func(context.Context) *GPTDegradationConfig { return cfg },
 		WithGPTDegradationProxyRateLimit(1000, 100),
 		WithGPTDegradationNowFunc(func() time.Time { return now }),
-		WithGPTDegradationSeedFunc(func(int64) int64 { return seedSeq.Add(1) }),
 	)
 	svc.SetMigrationHook(func(direction, trigger string) {
 		migrations = append(migrations, direction+":"+trigger)
@@ -881,9 +972,8 @@ func TestGPTDegradationService_RunSweepOnceSkipsDegradedAndRefreshesMetrics(t *t
 
 	exec := &fakeGPTProbeExecutor{
 		handler: func(_ context.Context, _ *Account, req GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
-			ch := GenerateGPTDegradationChallenge(5)
 			return &GPTDegradationProbeResponse{
-				OutputText:      "FINAL_ANSWER: " + strconv.FormatInt(ch.ExpectedAnswer, 10),
+				OutputText:      "最少需要取出 21 个糖果。",
 				ReasoningTokens: 900,
 				Model:           req.Model,
 			}, nil
@@ -953,9 +1043,8 @@ func TestGPTDegradationService_ObservePassiveUsageTriggersRateLimitedProbe(t *te
 	exec := &fakeGPTProbeExecutor{
 		handler: func(_ context.Context, _ *Account, req GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
 			defer func() { probeDone <- struct{}{} }()
-			ch := GenerateGPTDegradationChallenge(9)
 			return &GPTDegradationProbeResponse{
-				OutputText:      "FINAL_ANSWER: " + strconv.FormatInt(ch.ExpectedAnswer, 10),
+				OutputText:      "21",
 				ReasoningTokens: 516, // truncated -> suspect on 1st passive probe, NOT migrated directly
 				Model:           req.Model,
 			}, nil
@@ -1041,9 +1130,8 @@ func TestGPTDegradationService_StartStopBackgroundLoop(t *testing.T) {
 			case probed <- struct{}{}:
 			default:
 			}
-			ch := GenerateGPTDegradationChallenge(3)
 			return &GPTDegradationProbeResponse{
-				OutputText:      "FINAL_ANSWER: " + strconv.FormatInt(ch.ExpectedAnswer, 10),
+				OutputText:      "21",
 				ReasoningTokens: 1000,
 				Model:           req.Model,
 			}, nil

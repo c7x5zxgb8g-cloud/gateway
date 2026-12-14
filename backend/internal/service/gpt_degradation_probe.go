@@ -6,9 +6,16 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
+	// GPTDegradationChallengeFamilyCandyPairing identifies the community-proven
+	// candy-pairing benchmark challenge.
+	GPTDegradationChallengeFamilyCandyPairing = "candy_pairing"
+	// GPTDegradationChallengeFamilyBank identifies custom challenge bank items.
+	GPTDegradationChallengeFamilyBank = "challenge_bank"
 	// GPTDegradationChallengeFamilyPigeonhole identifies the worst-case
 	// multi-constraint inventory draw challenge family.
 	GPTDegradationChallengeFamilyPigeonhole = "pigeonhole_inventory"
@@ -20,22 +27,115 @@ const (
 	GPTDegradationChallengeFamilySchedule = "dag_critical_path"
 
 	gptDegradationSystemPrompt = "You are solving an exact discrete mathematics and deterministic logic problem. Verify every step carefully before answering. End your response with a final line in the exact format: FINAL_ANSWER: <integer>"
+
+	candyPairingPrompt = `不使用任何外部工具回答以下问题：
+
+在一个黑色的袋子里放有三种口味的糖果，每种糖果有两种不同的形状（圆形和五角星形，不同的形状靠手感可以分辨）。现已知不同口味的糖和不同形状的数量统计如下表。参赛者需要在活动前决定摸出的糖果数目，那么，最少取出多少个糖果才能保证手中同时拥有不同形状的苹果味和桃子味的糖？（同时手中有圆形苹果味匹配五角星桃子味糖果，或者有圆形桃子味匹配五角星苹果味糖果都满足要求）
+
+        苹果味  桃子味  西瓜味
+圆形       7      9      8
+五角星形   7      6      4`
 )
 
-// GPTDegradationChallenge holds a deterministically generated reasoning task
-// together with its mathematically exact ground-truth integer answer.
+// GPTDegradationChallenge holds a selected or generated reasoning task together
+// with its expected answer and matching rule.
 type GPTDegradationChallenge struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
 	Seed           int64  `json:"seed"`
 	Family         string `json:"family"`
-	SystemPrompt   string `json:"system_prompt"`
+	SystemPrompt   string `json:"system_prompt,omitempty"`
 	Prompt         string `json:"prompt"`
-	ExpectedAnswer int64  `json:"expected_answer"`
+	ExpectedAnswer string `json:"expected_answer"`
+	MatchMode      string `json:"match_mode"`
 }
 
 var (
 	finalAnswerMarkerRE = regexp.MustCompile(`(?i)FINAL_ANSWER\s*[:=]\s*[*_\x60\s]*(-?\d+)`)
 	standaloneIntRE     = regexp.MustCompile(`(?:^|[^0-9A-Za-z_])(-?\d+)(?:[^0-9A-Za-z_]|$)`)
+	codeFenceWrapRE     = regexp.MustCompile("(?s)^```[^\\n]*\\n?(.*?)\\n?```$")
+	boldAsteriskRE      = regexp.MustCompile(`\*\*([^\n]+?)\*\*`)
+	boldUnderscoreRE    = regexp.MustCompile(`__([^\n]+?)__`)
+	strikeTildeRE       = regexp.MustCompile(`~~([^\n]+?)~~`)
+	inlineCodeRE        = regexp.MustCompile("`+([^`\n]+?)`+")
+	singleAsteriskRE    = regexp.MustCompile(`(^|[^\w*])\*([^*\s][^*]*?)\*([^\w*]|$)`)
 )
+
+// DefaultCandyPairingChallenge returns the community-verified candy-pairing
+// reasoning benchmark (expected answer: "21", standalone integer matching).
+func DefaultCandyPairingChallenge() GPTDegradationChallengeItem {
+	return GPTDegradationChallengeItem{
+		ID:             GPTDegradationChallengeFamilyCandyPairing,
+		Name:           "糖果配对推理题",
+		Prompt:         candyPairingPrompt,
+		ExpectedAnswer: "21",
+		MatchMode:      GPTDegradationMatchModeStandaloneInt,
+		Enabled:        true,
+	}
+}
+
+// DefaultGPTDegradationChallenges returns the default challenge bank containing
+// the proven candy-pairing benchmark.
+func DefaultGPTDegradationChallenges() []GPTDegradationChallengeItem {
+	return []GPTDegradationChallengeItem{
+		DefaultCandyPairingChallenge(),
+	}
+}
+
+// SelectGPTDegradationChallenge chooses the next challenge from cfg:
+//   - "bank" (default): round-robins across enabled cfg.Challenges (falling back
+//     to DefaultCandyPairingChallenge when empty).
+//   - "randomized": delegates to GenerateGPTDegradationChallenge(seq).
+func SelectGPTDegradationChallenge(cfg *GPTDegradationConfig, seq int64) GPTDegradationChallenge {
+	if cfg != nil && strings.EqualFold(strings.TrimSpace(cfg.ChallengeMode), GPTDegradationChallengeModeRandomized) {
+		return GenerateGPTDegradationChallenge(seq)
+	}
+
+	var enabled []GPTDegradationChallengeItem
+	if cfg != nil {
+		for _, item := range cfg.Challenges {
+			if item.Enabled && strings.TrimSpace(item.Prompt) != "" && strings.TrimSpace(item.ExpectedAnswer) != "" {
+				enabled = append(enabled, item)
+			}
+		}
+	}
+	if len(enabled) == 0 {
+		enabled = DefaultGPTDegradationChallenges()
+	}
+
+	idx := int(seq % int64(len(enabled)))
+	if idx < 0 {
+		idx += len(enabled)
+	}
+	item := enabled[idx]
+
+	id := strings.TrimSpace(item.ID)
+	if id == "" {
+		id = fmt.Sprintf("challenge_%d", idx+1)
+	}
+	name := strings.TrimSpace(item.Name)
+	if name == "" {
+		name = id
+	}
+	family := GPTDegradationChallengeFamilyBank
+	if id == GPTDegradationChallengeFamilyCandyPairing {
+		family = GPTDegradationChallengeFamilyCandyPairing
+	}
+	matchMode := strings.ToLower(strings.TrimSpace(item.MatchMode))
+	if matchMode == "" {
+		matchMode = GPTDegradationMatchModeStandaloneInt
+	}
+
+	return GPTDegradationChallenge{
+		ID:             id,
+		Name:           name,
+		Seed:           seq,
+		Family:         family,
+		Prompt:         item.Prompt,
+		ExpectedAnswer: strings.TrimSpace(item.ExpectedAnswer),
+		MatchMode:      matchMode,
+	}
+}
 
 // GenerateGPTDegradationChallenge produces an original, parameterized multi-step
 // reasoning challenge from seed. The family rotates deterministically across 3
@@ -119,11 +219,14 @@ func generatePigeonholeInventoryChallenge(seed int64, rng *rand.Rand) GPTDegrada
 	)
 
 	return GPTDegradationChallenge{
+		ID:             GPTDegradationChallengeFamilyPigeonhole,
+		Name:           GPTDegradationChallengeFamilyPigeonhole,
 		Seed:           seed,
 		Family:         GPTDegradationChallengeFamilyPigeonhole,
 		SystemPrompt:   gptDegradationSystemPrompt,
 		Prompt:         prompt,
-		ExpectedAnswer: answer,
+		ExpectedAnswer: strconv.FormatInt(answer, 10),
+		MatchMode:      GPTDegradationMatchModeStandaloneInt,
 	}
 }
 
@@ -220,11 +323,14 @@ func generateStatefulLedgerChallenge(seed int64, rng *rand.Rand) GPTDegradationC
 	)
 
 	return GPTDegradationChallenge{
+		ID:             GPTDegradationChallengeFamilyLedger,
+		Name:           GPTDegradationChallengeFamilyLedger,
 		Seed:           seed,
 		Family:         GPTDegradationChallengeFamilyLedger,
 		SystemPrompt:   gptDegradationSystemPrompt,
 		Prompt:         prompt,
-		ExpectedAnswer: answer,
+		ExpectedAnswer: strconv.FormatInt(answer, 10),
+		MatchMode:      GPTDegradationMatchModeStandaloneInt,
 	}
 }
 
@@ -309,16 +415,19 @@ func generateDAGCriticalPathChallenge(seed int64, rng *rand.Rand) GPTDegradation
 	)
 
 	return GPTDegradationChallenge{
+		ID:             GPTDegradationChallengeFamilySchedule,
+		Name:           GPTDegradationChallengeFamilySchedule,
 		Seed:           seed,
 		Family:         GPTDegradationChallengeFamilySchedule,
 		SystemPrompt:   gptDegradationSystemPrompt,
 		Prompt:         prompt,
-		ExpectedAnswer: answer,
+		ExpectedAnswer: strconv.FormatInt(answer, 10),
+		MatchMode:      GPTDegradationMatchModeStandaloneInt,
 	}
 }
 
 // EvaluateGPTDegradationProbe scores a probe response against the expected
-// challenge answer and minimum reasoning token budget.
+// challenge answer, match mode, and optional minimum reasoning token budget.
 //
 // Evaluation priority:
 //  1. Nil response -> outcome "error"
@@ -334,22 +443,123 @@ func EvaluateGPTDegradationProbe(
 		return GPTDegradationProbeOutcomeError, false, "empty probe response"
 	}
 
-	got, ok := extractProbeFinalInteger(resp.OutputText)
-	if !ok {
-		return GPTDegradationProbeOutcomeFailAnswer, false, fmt.Sprintf("unable to parse integer answer (expected %d)", challenge.ExpectedAnswer)
-	}
-	if got != challenge.ExpectedAnswer {
-		return GPTDegradationProbeOutcomeFailAnswer, false, fmt.Sprintf("answer mismatch: got %d, expected %d", got, challenge.ExpectedAnswer)
+	normalized := normalizeProbeResponseText(resp.OutputText)
+	matched, matchReason := matchProbeAnswer(challenge, normalized)
+	if !matched {
+		return GPTDegradationProbeOutcomeFailAnswer, false, matchReason
 	}
 
 	if minReasoningTokens > 0 && resp.ReasoningTokens < minReasoningTokens {
 		return GPTDegradationProbeOutcomeFailReasoningTruncated, true, fmt.Sprintf(
-			"reasoning tokens truncated: got %d < min %d (answer matched %d)",
+			"reasoning tokens truncated: got %d < min %d (answer matched %q)",
 			resp.ReasoningTokens, minReasoningTokens, challenge.ExpectedAnswer,
 		)
 	}
 
 	return GPTDegradationProbeOutcomePass, true, ""
+}
+
+func normalizeProbeResponseText(text string) string {
+	normalized := norm.NFKC.String(text)
+	normalized = strings.ReplaceAll(normalized, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	normalized = strings.TrimSpace(normalized)
+	if normalized == "" {
+		return ""
+	}
+
+	if m := codeFenceWrapRE.FindStringSubmatch(normalized); len(m) >= 2 {
+		normalized = strings.TrimSpace(m[1])
+	}
+
+	// Strip common inline Markdown emphasis / backticks so "**21**" or "`21`"
+	// normalizes cleanly while preserving surrounding punctuation/spacing.
+	for i := 0; i < 3; i++ {
+		next := boldAsteriskRE.ReplaceAllString(normalized, "$1")
+		next = boldUnderscoreRE.ReplaceAllString(next, "$1")
+		next = strikeTildeRE.ReplaceAllString(next, "$1")
+		next = inlineCodeRE.ReplaceAllString(next, "$1")
+		next = singleAsteriskRE.ReplaceAllString(next, "$1$2$3")
+		if next == normalized {
+			break
+		}
+		normalized = next
+	}
+	return strings.TrimSpace(normalized)
+}
+
+func matchProbeAnswer(challenge GPTDegradationChallenge, normalized string) (bool, string) {
+	expected := strings.TrimSpace(norm.NFKC.String(challenge.ExpectedAnswer))
+	if normalized == "" {
+		return false, fmt.Sprintf("empty response (expected %q)", expected)
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(challenge.MatchMode))
+	if mode == "" {
+		mode = GPTDegradationMatchModeStandaloneInt
+	}
+
+	switch mode {
+	case GPTDegradationMatchModeExact:
+		if normalized == expected {
+			return true, ""
+		}
+		return false, fmt.Sprintf("answer mismatch: exact match failed (expected %q)", expected)
+
+	case GPTDegradationMatchModeContains:
+		if expected != "" && strings.Contains(normalized, expected) {
+			return true, ""
+		}
+		return false, fmt.Sprintf("answer mismatch: expected substring %q not found", expected)
+
+	case GPTDegradationMatchModeRegex:
+		re, err := regexp.Compile(expected)
+		if err != nil {
+			return false, fmt.Sprintf("invalid regex expected answer %q: %v", expected, err)
+		}
+		if re.MatchString(normalized) {
+			return true, ""
+		}
+		return false, fmt.Sprintf("answer mismatch: regex %q did not match", expected)
+
+	default: // GPTDegradationMatchModeStandaloneInt
+		// Priority 1: If explicit FINAL_ANSWER marker(s) are present, validate the last marker.
+		if matches := finalAnswerMarkerRE.FindAllStringSubmatch(normalized, -1); len(matches) > 0 {
+			last := matches[len(matches)-1]
+			if len(last) >= 2 {
+				if strings.TrimSpace(last[1]) == expected {
+					return true, ""
+				}
+				return false, fmt.Sprintf("answer mismatch: got %q, expected %q", strings.TrimSpace(last[1]), expected)
+			}
+		}
+
+		// Priority 2: If an entire final non-empty line contains two candidate integers
+		// without a FINAL_ANSWER marker and does not appear to be natural prose, avoid
+		// ambiguity when randomized integer prompts expect a single final value.
+		if expectedInt, err := strconv.ParseInt(expected, 10, 64); err == nil &&
+			(challenge.Family == GPTDegradationChallengeFamilyPigeonhole ||
+				challenge.Family == GPTDegradationChallengeFamilyLedger ||
+				challenge.Family == GPTDegradationChallengeFamilySchedule) {
+			got, ok := extractProbeFinalInteger(normalized)
+			if !ok {
+				return false, fmt.Sprintf("unable to parse integer answer (expected %d)", expectedInt)
+			}
+			if got != expectedInt {
+				return false, fmt.Sprintf("answer mismatch: got %d, expected %d", got, expectedInt)
+			}
+			return true, ""
+		}
+
+		// Priority 3: Standalone token matching (matching (?<!\d)<expected>(?!\d)
+		// without Go regexp lookbehind), so "21" matches "**21**" or "答：21。"
+		// but never matches "121" or "210".
+		pattern := regexp.MustCompile(`(?:^|[^0-9])` + regexp.QuoteMeta(expected) + `(?:[^0-9]|$)`)
+		if pattern.MatchString(normalized) {
+			return true, ""
+		}
+		return false, fmt.Sprintf("answer mismatch: standalone %q not found", expected)
+	}
 }
 
 func extractProbeFinalInteger(text string) (int64, bool) {
