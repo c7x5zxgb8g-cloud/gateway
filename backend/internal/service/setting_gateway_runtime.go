@@ -13,6 +13,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"golang.org/x/sync/singleflight"
 )
@@ -107,6 +108,17 @@ const antigravityProtocolSpecCacheTTL = 60 * time.Second
 const antigravityProtocolSpecErrorTTL = 5 * time.Second
 const antigravityProtocolSpecDBTimeout = 5 * time.Second
 const antigravityProtocolSpecSFKey = "antigravity_protocol_spec"
+
+// cachedGPTDegradationConfig 缓存 GPT OAuth 降智检测与迁移热配置（进程内缓存，60s TTL）
+type cachedGPTDegradationConfig struct {
+	cfg       *GPTDegradationConfig
+	expiresAt int64 // unix nano
+}
+
+const gptDegradationConfigCacheTTL = 60 * time.Second
+const gptDegradationConfigErrorTTL = 5 * time.Second
+const gptDegradationConfigDBTimeout = 5 * time.Second
+const gptDegradationConfigSFKey = "gpt_degradation_config"
 
 // DefaultOpenAICodexUserAgent 是 OpenAI Codex 默认 User-Agent，用于规避浏览器 UA 的质询。
 // 默认采用 codex_cli_rs 身份，避免历史 codex-tui 出口触发 sub2api 的身份风控指纹。
@@ -363,6 +375,111 @@ func (s *SettingService) invalidateAntigravityProtocolSpecCache() {
 	}
 	s.antigravityProtocolSpecSF.Forget(antigravityProtocolSpecSFKey)
 	s.antigravityProtocolSpecCache.Store((*cachedAntigravityProtocolSpec)(nil))
+}
+
+// GetGPTDegradationConfig 返回 GPT OAuth 降智检测热配置。
+// 后台设置优先；为空、缺失或解析失败时回退到 DefaultGPTDegradationConfig（解析失败记录警告日志）。
+// 使用进程内 60s TTL 缓存 + singleflight，返回深拷贝，避免调用方修改缓存内部状态。
+func (s *SettingService) GetGPTDegradationConfig(ctx context.Context) *GPTDegradationConfig {
+	if s == nil || s.settingRepo == nil {
+		return DefaultGPTDegradationConfig()
+	}
+	if cached, ok := s.gptDegradationConfigCache.Load().(*cachedGPTDegradationConfig); ok && cached != nil && cached.cfg != nil {
+		if time.Now().UnixNano() < cached.expiresAt {
+			return cached.cfg.Clone().Normalize()
+		}
+	}
+
+	result, _, _ := s.gptDegradationConfigSF.Do(gptDegradationConfigSFKey, func() (any, error) {
+		if cached, ok := s.gptDegradationConfigCache.Load().(*cachedGPTDegradationConfig); ok && cached != nil && cached.cfg != nil {
+			if time.Now().UnixNano() < cached.expiresAt {
+				return cached.cfg, nil
+			}
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gptDegradationConfigDBTimeout)
+		defer cancel()
+		raw, err := s.settingRepo.GetValue(dbCtx, SettingKeyGPTDegradationConfig)
+		if err != nil && !errors.Is(err, ErrSettingNotFound) {
+			slog.Warn("failed to get gpt degradation config setting", "error", err)
+			fallback := DefaultGPTDegradationConfig()
+			s.gptDegradationConfigCache.Store(&cachedGPTDegradationConfig{
+				cfg:       fallback,
+				expiresAt: time.Now().Add(gptDegradationConfigErrorTTL).UnixNano(),
+			})
+			return fallback, nil
+		}
+		var cfg *GPTDegradationConfig
+		if strings.TrimSpace(raw) == "" {
+			cfg = DefaultGPTDegradationConfig()
+		} else {
+			parsed, parseErr := ParseGPTDegradationConfig(raw)
+			if parseErr != nil {
+				slog.Warn("failed to parse gpt degradation config setting; falling back to default", "error", parseErr)
+				cfg = DefaultGPTDegradationConfig()
+			} else {
+				cfg = parsed.Normalize()
+			}
+		}
+		s.gptDegradationConfigCache.Store(&cachedGPTDegradationConfig{
+			cfg:       cfg,
+			expiresAt: time.Now().Add(gptDegradationConfigCacheTTL).UnixNano(),
+		})
+		return cfg, nil
+	})
+	if cfg, ok := result.(*GPTDegradationConfig); ok && cfg != nil {
+		return cfg.Clone().Normalize()
+	}
+	return DefaultGPTDegradationConfig()
+}
+
+// SaveGPTDegradationConfig 校验并持久化 GPT OAuth 降智检测热配置，保存后立即失效本地缓存。
+func (s *SettingService) SaveGPTDegradationConfig(ctx context.Context, cfg *GPTDegradationConfig) (*GPTDegradationConfig, error) {
+	if s == nil || s.settingRepo == nil {
+		return nil, ErrGPTDegradationNotConfigured
+	}
+	if cfg == nil {
+		return nil, infraerrors.BadRequest("INVALID_GPT_DEGRADATION_CONFIG", "gpt degradation config is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	next := cfg.Clone()
+	next.ProbeModel = strings.TrimSpace(next.ProbeModel)
+	next.ProbeReasoningEffort = strings.ToLower(strings.TrimSpace(next.ProbeReasoningEffort))
+	if next.GroupMappings == nil {
+		next.GroupMappings = make(map[int64]int64)
+	}
+	if err := next.Validate(); err != nil {
+		return nil, infraerrors.BadRequest("INVALID_GPT_DEGRADATION_CONFIG", err.Error())
+	}
+	next = next.Normalize()
+
+	encoded, err := json.Marshal(next)
+	if err != nil {
+		return nil, fmt.Errorf("marshal gpt degradation config: %w", err)
+	}
+	if err := s.settingRepo.Set(ctx, SettingKeyGPTDegradationConfig, string(encoded)); err != nil {
+		return nil, fmt.Errorf("persist gpt degradation config: %w", err)
+	}
+
+	s.invalidateGPTDegradationConfigCache()
+	if s.onUpdate != nil {
+		s.onUpdate()
+	}
+	return next.Clone(), nil
+}
+
+// invalidateGPTDegradationConfigCache 丢弃 GPT 降智检测热配置缓存，下次读取回源。
+func (s *SettingService) invalidateGPTDegradationConfigCache() {
+	if s == nil {
+		return
+	}
+	s.gptDegradationConfigSF.Forget(gptDegradationConfigSFKey)
+	s.gptDegradationConfigCache.Store((*cachedGPTDegradationConfig)(nil))
 }
 
 // GetOpenAICodexUserAgent 返回 OpenAI Codex 上游请求使用的 User-Agent。

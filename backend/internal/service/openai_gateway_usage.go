@@ -283,6 +283,28 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if err != nil {
 		return err
 	}
+	if s.gptDegradationService != nil && !input.CyberBlocked && billingAccount != nil &&
+		billingAccount.Platform == PlatformOpenAI && billingAccount.Type == AccountTypeOAuth && !billingAccount.IsShadow() {
+		observedModel := strings.TrimSpace(result.UpstreamModel)
+		if observedModel == "" {
+			observedModel = strings.TrimSpace(result.Model)
+		}
+		observedEffort := ""
+		if result.ReasoningEffort != nil {
+			observedEffort = strings.TrimSpace(*result.ReasoningEffort)
+		}
+		if observedEffort == "" && result.RequestedReasoningEffort != nil {
+			observedEffort = strings.TrimSpace(*result.RequestedReasoningEffort)
+		}
+		s.gptDegradationService.ObservePassiveUsage(
+			ctx,
+			billingAccount,
+			observedModel,
+			observedEffort,
+			result.Usage.InputTokens,
+			result.Usage.ReasoningTokens,
+		)
+	}
 	if !isGrokVideoUsageResult(result, nil) {
 		ApplyOpenAIImageBillingResolution(result)
 	}

@@ -471,6 +471,18 @@ func registerOpenAIOAuthRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		openai.POST("/accounts/:id/reset-quota", h.Admin.OpenAIOAuth.ResetQuota)
 		openai.POST("/accounts/:id/referrals/refresh", h.Admin.OpenAIOAuth.RefreshReferrals)
 		openai.POST("/accounts/:id/referrals/invite", h.Admin.OpenAIOAuth.SendReferralInvite)
+
+		if h.Admin.GPTDegradation != nil {
+			degradation := openai.Group("/degradation")
+			{
+				degradation.GET("/config", h.Admin.GPTDegradation.GetConfig)
+				degradation.PUT("/config", h.Admin.GPTDegradation.UpdateConfig)
+				degradation.GET("/accounts", h.Admin.GPTDegradation.ListDegradedAccounts)
+				degradation.POST("/check", h.Admin.GPTDegradation.TriggerCheck)
+				degradation.POST("/accounts/:id/degrade", h.Admin.GPTDegradation.ManualDegrade)
+				degradation.POST("/accounts/:id/restore", h.Admin.GPTDegradation.ManualRestore)
+			}
+		}
 	}
 }
 

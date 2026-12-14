@@ -41,6 +41,10 @@ func TestRegisterPoolMetricsHooks_All10MetricsAndZeroHighCardinalityLabels(t *te
 		AddRow("antigravity", "pro", "warmup", 1).
 		AddRow("antigravity", "pro", "quarantined", 1)
 	mock.ExpectQuery(regexp.QuoteMeta(poolAccountsSnapshotQuery)).WillReturnRows(rows)
+	degradedRows := sqlmock.NewRows([]string{"plan_type", "count"}).
+		AddRow("plus", 2).
+		AddRow("team", 1)
+	mock.ExpectQuery(regexp.QuoteMeta(gptDegradedAccountsSnapshotQuery)).WillReturnRows(degradedRows)
 
 	collector := NewPoolMetricsCollector(db, pm, time.Minute)
 	require.NoError(t, collector.CollectOnce(context.Background()))
@@ -85,7 +89,13 @@ func TestRegisterPoolMetricsHooks_All10MetricsAndZeroHighCardinalityLabels(t *te
 	service.NotifyUpstreamRequestDuration("antigravity", service.AntigravityBucketClaude, http.StatusOK, 250*time.Millisecond)
 	service.NotifyUpstreamRequestDuration("antigravity", service.AntigravityBucketGeminiPro, 0, 120*time.Millisecond)
 
-	// Verify exposition contains all 10 metric families and zero forbidden labels
+	// 11, 12, 13: GPT degradation metrics (checks, migrations, degraded accounts gauge)
+	service.NotifyGPTDegradationCheck(string(service.GPTDegradationProbeOutcomePass))
+	service.NotifyGPTDegradationCheck(string(service.GPTDegradationProbeOutcomeFailReasoningTruncated))
+	service.NotifyGPTDegradedMigration(service.GPTDegradationDirectionToDegraded, service.GPTDegradationTriggerAutoProbe)
+	service.NotifyGPTDegradedMigration(service.GPTDegradationDirectionManualRestore, service.GPTDegradationTriggerManual)
+
+	// Verify exposition contains all 13 metric families and zero forbidden labels
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	metrics.NewMetricsHandler(pm.Gatherer(), "").ServeHTTP(rec, req)
@@ -103,6 +113,9 @@ func TestRegisterPoolMetricsHooks_All10MetricsAndZeroHighCardinalityLabels(t *te
 		metrics.MetricProxyASNBreakerOpen,
 		metrics.MetricCredentialCryptoErrorsTotal,
 		metrics.MetricUpstreamRequestDurationSecs,
+		metrics.MetricGPTDegradationChecksTotal,
+		metrics.MetricGPTDegradedMigrationsTotal,
+		metrics.MetricGPTDegradedAccountsTotal,
 	}
 	for _, metricName := range expectedMetrics {
 		require.Contains(t, body, metricName, "expected Prometheus exposition to contain %s", metricName)
@@ -113,6 +126,10 @@ func TestRegisterPoolMetricsHooks_All10MetricsAndZeroHighCardinalityLabels(t *te
 	require.Contains(t, body, `reason="account_evicted"`)
 	require.Contains(t, body, `status_class="2xx"`)
 	require.Contains(t, body, `status_class="network_error"`)
+	require.Contains(t, body, `sub2api_gpt_degraded_accounts_total{plan_type="plus"} 2`)
+	require.Contains(t, body, `sub2api_gpt_degraded_accounts_total{plan_type="team"} 1`)
+	require.Contains(t, body, `direction="to_degraded",trigger="auto_probe"`)
+	require.Contains(t, body, `direction="manual_restore",trigger="manual"`)
 
 	require.NoError(t, metrics.CheckForbiddenLabels(pm.Gatherer()))
 	for _, forbidden := range metrics.ForbiddenHighCardinalityLabels {
@@ -138,6 +155,9 @@ func TestPoolMetricsCollector_CollectOnce_ComputesTotalsAndHealthyRatio(t *testi
 		AddRow("openai", sql.NullString{Valid: false}, "warmup", 2).
 		AddRow("openai", "", "quarantined", 2)
 	mock.ExpectQuery(regexp.QuoteMeta(poolAccountsSnapshotQuery)).WillReturnRows(rows1)
+	mock.ExpectQuery(regexp.QuoteMeta(gptDegradedAccountsSnapshotQuery)).WillReturnRows(
+		sqlmock.NewRows([]string{"plan_type", "count"}).AddRow("plus", 1),
+	)
 
 	collector := NewPoolMetricsCollector(db, pm, 50*time.Millisecond)
 	require.NoError(t, collector.CollectOnce(context.Background()))
@@ -163,6 +183,9 @@ func TestPoolMetricsCollector_CollectOnce_ComputesTotalsAndHealthyRatio(t *testi
 	rows2 := sqlmock.NewRows([]string{"platform", "tier", "lifecycle_state", "count"}).
 		AddRow("antigravity", "pro", "active", 5)
 	mock.ExpectQuery(regexp.QuoteMeta(poolAccountsSnapshotQuery)).WillReturnRows(rows2)
+	mock.ExpectQuery(regexp.QuoteMeta(gptDegradedAccountsSnapshotQuery)).WillReturnRows(
+		sqlmock.NewRows([]string{"plan_type", "count"}),
+	)
 
 	collector.Start(context.Background())
 	require.Eventually(t, func() bool {

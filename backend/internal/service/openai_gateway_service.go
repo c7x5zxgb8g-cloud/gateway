@@ -233,6 +233,7 @@ type OpenAIUsage struct {
 	CacheCreation12hInputTokens int `json:"cache_creation_12h_input_tokens,omitempty"`
 	CacheReadInputTokens        int `json:"cache_read_input_tokens,omitempty"`
 	ImageOutputTokens           int `json:"image_output_tokens,omitempty"`
+	ReasoningTokens             int `json:"reasoning_tokens,omitempty"`
 
 	cacheCreationInputTokensPresent bool
 }
@@ -477,6 +478,7 @@ type OpenAIGatewayService struct {
 	channelService        *ChannelService
 	balanceNotifyService  *BalanceNotifyService
 	settingService        *SettingService
+	gptDegradationService *GPTDegradationService
 	userPlatformQuotaRepo UserPlatformQuotaRepository
 	liveAttestation       liveattestation.Provider
 	liveAttestationCipher SecretEncryptor

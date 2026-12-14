@@ -22,6 +22,8 @@ const (
 	defaultPoolMetricsQueryTimeout    = 5 * time.Second
 
 	poolAccountsSnapshotQuery = `SELECT platform, COALESCE(NULLIF(extra->>'tier',''), NULLIF(extra->>'plan_type',''), 'unknown') AS tier, lifecycle_state, COUNT(*) FROM accounts WHERE deleted_at IS NULL GROUP BY 1, 2, 3`
+
+	gptDegradedAccountsSnapshotQuery = `SELECT COALESCE(NULLIF(credentials->>'plan_type',''), 'unknown') AS plan_type, COUNT(*) FROM accounts WHERE deleted_at IS NULL AND platform = 'openai' AND extra->'gpt_degradation'->>'state' = 'degraded' GROUP BY 1`
 )
 
 // RegisterPoolMetricsHooks wires all process-wide low-cardinality observability
@@ -37,6 +39,9 @@ func RegisterPoolMetricsHooks(pm *metrics.PoolMetrics) {
 		service.SetASNBreakerOpenHook(nil)
 		crypto.SetCredentialCryptoErrorHook(nil)
 		service.SetUpstreamRequestDurationHook(nil)
+		service.SetGPTDegradationCheckHook(nil)
+		service.SetGPTDegradedMigrationHook(nil)
+		service.SetGPTDegradedAccountsSnapshotHook(nil)
 		return
 	}
 
@@ -51,6 +56,9 @@ func RegisterPoolMetricsHooks(pm *metrics.PoolMetrics) {
 	service.SetASNBreakerOpenHook(pm.SetProxyASNBreakerOpen)
 	crypto.SetCredentialCryptoErrorHook(pm.IncCredentialCryptoError)
 	service.SetUpstreamRequestDurationHook(pm.ObserveUpstreamRequestDuration)
+	service.SetGPTDegradationCheckHook(pm.IncGPTDegradationCheck)
+	service.SetGPTDegradedMigrationHook(pm.IncGPTDegradedMigration)
+	service.SetGPTDegradedAccountsSnapshotHook(pm.SetGPTDegradedAccountsSnapshot)
 }
 
 // PoolMetricsCollector periodically aggregates non-deleted account counts by
@@ -126,7 +134,36 @@ func (c *PoolMetricsCollector) CollectOnce(ctx context.Context) error {
 	}
 
 	c.metrics.SetPoolAccountsSnapshot(counts)
+	c.collectGPTDegradedAccounts(ctx)
 	return nil
+}
+
+func (c *PoolMetricsCollector) collectGPTDegradedAccounts(ctx context.Context) {
+	rows, err := c.db.QueryContext(ctx, gptDegradedAccountsSnapshotQuery)
+	if err != nil {
+		slog.Debug("gpt degraded accounts metrics snapshot skipped", "error", err)
+		return
+	}
+	defer func() { _ = rows.Close() }()
+
+	counts := make(map[string]int)
+	for rows.Next() {
+		var (
+			planType sql.NullString
+			count    int
+		)
+		if scanErr := rows.Scan(&planType, &count); scanErr != nil {
+			slog.Warn("gpt degraded accounts metrics scan failed", "error", scanErr)
+			return
+		}
+		counts[planType.String] += count
+	}
+	if err := rows.Err(); err != nil {
+		slog.Warn("gpt degraded accounts metrics rows error", "error", err)
+		return
+	}
+
+	c.metrics.SetGPTDegradedAccountsSnapshot(counts)
 }
 
 // Start begins periodic background collection. Safe to call multiple times.

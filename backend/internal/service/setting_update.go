@@ -94,6 +94,7 @@ func (s *SettingService) refreshCachedSettingsAfterWrite(ctx context.Context, se
 	if err != nil {
 		slog.Warn("refresh cached settings after partial update failed", "error", err)
 		s.invalidateAntigravityProtocolSpecCache()
+		s.invalidateGPTDegradationConfigCache()
 		return
 	}
 	s.refreshCachedSettings(stored)
@@ -754,6 +755,7 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 		expiresAt: time.Now().Add(antigravityUserAgentVersionCacheTTL).UnixNano(),
 	})
 	s.invalidateAntigravityProtocolSpecCache()
+	s.invalidateGPTDegradationConfigCache()
 	s.openAICodexUASF.Forget("openai_codex_user_agent")
 	codexUA := strings.TrimSpace(settings.OpenAICodexUserAgent)
 	if codexUA == "" {

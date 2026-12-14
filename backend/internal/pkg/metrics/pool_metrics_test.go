@@ -31,6 +31,12 @@ func populateAllMetrics(m *PoolMetrics) {
 	m.SetProxyASNBreakerOpen("AS13335", "104.16.0.0/24", true)
 	m.IncCredentialCryptoError("decrypt", "v1")
 	m.ObserveUpstreamRequestDuration("antigravity", "claude-sonnet", 200, 350*time.Millisecond)
+	m.IncGPTDegradationCheck("pass")
+	m.IncGPTDegradedMigration("to_degraded", "auto_probe")
+	m.SetGPTDegradedAccountsSnapshot(map[string]int{
+		"plus": 2,
+		"team": 1,
+	})
 }
 
 func gatherMap(t *testing.T, g prometheus.Gatherer) map[string]*dto.MetricFamily {
@@ -74,7 +80,7 @@ func findMetricByLabels(t *testing.T, mf *dto.MetricFamily, want map[string]stri
 	return nil
 }
 
-func TestNewPoolMetrics_ExactTenMetricsAndLowCardinalityLabels(t *testing.T) {
+func TestNewPoolMetrics_ExactThirteenMetricsAndLowCardinalityLabels(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	m, err := NewPoolMetrics(reg)
 	require.NoError(t, err)
@@ -97,9 +103,12 @@ func TestNewPoolMetrics_ExactTenMetricsAndLowCardinalityLabels(t *testing.T) {
 		MetricProxyASNBreakerOpen:         {dto.MetricType_GAUGE, []string{"asn", "subnet_cidr"}},
 		MetricCredentialCryptoErrorsTotal: {dto.MetricType_COUNTER, []string{"key_version", "op"}},
 		MetricUpstreamRequestDurationSecs: {dto.MetricType_HISTOGRAM, []string{"model_bucket", "platform", "status_class"}},
+		MetricGPTDegradationChecksTotal:   {dto.MetricType_COUNTER, []string{"result"}},
+		MetricGPTDegradedMigrationsTotal:  {dto.MetricType_COUNTER, []string{"direction", "trigger"}},
+		MetricGPTDegradedAccountsTotal:    {dto.MetricType_GAUGE, []string{"plan_type"}},
 	}
 
-	require.Len(t, families, 10, "must register and expose exact 10 metric families")
+	require.Len(t, families, 13, "must register and expose exact 13 metric families")
 
 	for name, spec := range expectedSpec {
 		mf, ok := families[name]
@@ -150,7 +159,7 @@ func TestForbiddenHighCardinalityLabels(t *testing.T) {
 			assert.NotContains(t, descStr, forbidden, "descriptor %q contains forbidden label %q", descStr, forbidden)
 		}
 	}
-	assert.Equal(t, 10, descCount, "must describe exact 10 collectors")
+	assert.Equal(t, 13, descCount, "must describe exact 13 collectors")
 
 	// 3. Verify CheckForbiddenLabels detects a bad metric exposing a forbidden label.
 	for _, forbidden := range ForbiddenHighCardinalityLabels {
@@ -284,6 +293,20 @@ func TestPoolMetrics_HelperMethodsAndNormalization(t *testing.T) {
 	m.ObserveUpstreamRequestDuration("claude", "sonnet", 0, 50*time.Millisecond)
 	m.ObserveUpstreamRequestDuration("", "", -1, -5*time.Second) // negative duration clamped to 0
 
+	m.IncGPTDegradationCheck("pass")
+	m.IncGPTDegradationCheck("fail_reasoning_truncated")
+	m.IncGPTDegradationCheck("  ")
+	m.IncGPTDegradedMigration("to_degraded", "auto_probe")
+	m.IncGPTDegradedMigration("manual_restore", "")
+	m.SetGPTDegradedAccountsSnapshot(map[string]int{
+		"Plus": 2,
+		"plus": 1,
+		"team": 4,
+		"":     3,
+		"pro":  0,
+		"bad":  -1,
+	})
+
 	families := gatherMap(t, reg)
 
 	assert.Equal(t, 1.0, findMetricByLabels(t, families[MetricEgressBlockedDirectTotal], map[string]string{
@@ -336,6 +359,42 @@ func TestPoolMetrics_HelperMethodsAndNormalization(t *testing.T) {
 	})
 	require.NotNil(t, clamped)
 	assert.Equal(t, 0.0, clamped.GetHistogram().GetSampleSum())
+
+	assert.Equal(t, 1.0, findMetricByLabels(t, families[MetricGPTDegradationChecksTotal], map[string]string{
+		"result": "pass",
+	}).GetCounter().GetValue())
+	assert.Equal(t, 1.0, findMetricByLabels(t, families[MetricGPTDegradationChecksTotal], map[string]string{
+		"result": "fail_reasoning_truncated",
+	}).GetCounter().GetValue())
+	assert.Equal(t, 1.0, findMetricByLabels(t, families[MetricGPTDegradationChecksTotal], map[string]string{
+		"result": "unknown",
+	}).GetCounter().GetValue())
+
+	assert.Equal(t, 1.0, findMetricByLabels(t, families[MetricGPTDegradedMigrationsTotal], map[string]string{
+		"direction": "to_degraded", "trigger": "auto_probe",
+	}).GetCounter().GetValue())
+	assert.Equal(t, 1.0, findMetricByLabels(t, families[MetricGPTDegradedMigrationsTotal], map[string]string{
+		"direction": "manual_restore", "trigger": "unknown",
+	}).GetCounter().GetValue())
+
+	degradedMF := families[MetricGPTDegradedAccountsTotal]
+	require.NotNil(t, degradedMF)
+	assert.Len(t, degradedMF.GetMetric(), 3)
+	assert.Equal(t, 3.0, findMetricByLabels(t, degradedMF, map[string]string{"plan_type": "plus"}).GetGauge().GetValue())
+	assert.Equal(t, 4.0, findMetricByLabels(t, degradedMF, map[string]string{"plan_type": "team"}).GetGauge().GetValue())
+	assert.Equal(t, 3.0, findMetricByLabels(t, degradedMF, map[string]string{"plan_type": "unknown"}).GetGauge().GetValue())
+
+	// Subsequent snapshot removes stale plan_type series cleanly.
+	m.SetGPTDegradedAccountsSnapshot(map[string]int{"pro": 2})
+	families = gatherMap(t, reg)
+	degradedMF = families[MetricGPTDegradedAccountsTotal]
+	require.NotNil(t, degradedMF)
+	assert.Len(t, degradedMF.GetMetric(), 1)
+	assert.Equal(t, 2.0, findMetricByLabels(t, degradedMF, map[string]string{"plan_type": "pro"}).GetGauge().GetValue())
+
+	m.SetGPTDegradedAccountsSnapshot(nil)
+	families = gatherMap(t, reg)
+	assert.Nil(t, families[MetricGPTDegradedAccountsTotal])
 }
 
 func TestStatusClass(t *testing.T) {
@@ -377,6 +436,9 @@ func TestPoolMetrics_NilSafe(t *testing.T) {
 		m.SetProxyASNBreakerOpen("AS13335", "1.2.3.0/24", true)
 		m.IncCredentialCryptoError("decrypt", "v1")
 		m.ObserveUpstreamRequestDuration("antigravity", "gemini", 200, time.Second)
+		m.IncGPTDegradationCheck("pass")
+		m.IncGPTDegradedMigration("to_degraded", "auto_probe")
+		m.SetGPTDegradedAccountsSnapshot(map[string]int{"plus": 1})
 	})
 }
 
@@ -425,6 +487,13 @@ func TestPoolMetrics_ConcurrentUpdatesAndScrape(t *testing.T) {
 				m.SetProxyASNBreakerOpen("AS13335", "10.0.0.0/24", j%2 == 0)
 				m.IncCredentialCryptoError("decrypt", "v2")
 				m.ObserveUpstreamRequestDuration("antigravity", "pro", 200, 100*time.Millisecond)
+				m.IncGPTDegradationCheck("pass")
+				m.IncGPTDegradedMigration("to_degraded", "auto_probe")
+				if j%2 == 0 {
+					m.SetGPTDegradedAccountsSnapshot(map[string]int{"plus": id + 1, "team": 1})
+				} else {
+					m.SetGPTDegradedAccountsSnapshot(map[string]int{"pro": 2})
+				}
 			}
 		}(i)
 	}

@@ -1,0 +1,556 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// SettingKeyGPTDegradationConfig stores the JSON-encoded GPTDegradationConfig
+	// in system settings.
+	SettingKeyGPTDegradationConfig = "gpt_degradation_config"
+
+	// AccountExtraGPTDegradationKey stores the per-account GPTDegradationRecord
+	// under accounts.extra["gpt_degradation"].
+	AccountExtraGPTDegradationKey = "gpt_degradation"
+)
+
+// GPTDegradationState represents the degradation lifecycle state of a ChatGPT
+// OAuth account. Transitions into "degraded" are strictly one-way; only an
+// explicit admin manual restore can return an account to "normal".
+type GPTDegradationState string
+
+const (
+	GPTDegradationStateNormal   GPTDegradationState = "normal"
+	GPTDegradationStateSuspect  GPTDegradationState = "suspect"
+	GPTDegradationStateDegraded GPTDegradationState = "degraded"
+)
+
+// GPTDegradationProbeOutcome classifies the outcome of a single reasoning probe.
+type GPTDegradationProbeOutcome string
+
+const (
+	GPTDegradationProbeOutcomePass                   GPTDegradationProbeOutcome = "pass"
+	GPTDegradationProbeOutcomeFailAnswer             GPTDegradationProbeOutcome = "fail_answer"
+	GPTDegradationProbeOutcomeFailReasoningTruncated GPTDegradationProbeOutcome = "fail_reasoning_truncated"
+	GPTDegradationProbeOutcomeError                  GPTDegradationProbeOutcome = "error"
+)
+
+const (
+	// Trigger values for probe and migration telemetry.
+	GPTDegradationTriggerAutoProbe = "auto_probe"
+	GPTDegradationTriggerPassive   = "passive_trigger"
+	GPTDegradationTriggerManual    = "manual"
+
+	// Direction values for migration telemetry.
+	GPTDegradationDirectionToDegraded    = "to_degraded"
+	GPTDegradationDirectionManualRestore = "manual_restore"
+)
+
+const (
+	defaultGPTDegradationProbeModel         = "gpt-5.4"
+	defaultGPTDegradationReasoningEffort    = "high"
+	defaultGPTDegradationIntervalMinutes    = 180
+	minGPTDegradationIntervalMinutes        = 15
+	defaultGPTDegradationConcurrency        = 8
+	minGPTDegradationConcurrency            = 1
+	maxGPTDegradationConcurrency            = 32
+	defaultGPTDegradationTimeoutSeconds     = 60
+	minGPTDegradationTimeoutSeconds         = 10
+	maxGPTDegradationTimeoutSeconds         = 180
+	defaultGPTDegradationMinReasoningTokens = 600
+	defaultGPTDegradationThreshold          = 2
+	minGPTDegradationThreshold              = 1
+	maxGPTDegradationThreshold              = 10
+	defaultGPTDegradationPassiveMinInput    = 2000
+	defaultGPTDegradationPassiveStreak      = 3
+	defaultGPTDegradationCooldownMinutes    = 30
+)
+
+var (
+	// ErrGPTDegradationNotConfigured indicates required dependencies are missing.
+	ErrGPTDegradationNotConfigured = errors.New("gpt degradation service is not properly configured")
+	// ErrGPTDegradationAccountIneligible indicates the account is not a ChatGPT OAuth account.
+	ErrGPTDegradationAccountIneligible = errors.New("account is not an eligible openai oauth account")
+	// ErrGPTDegradationTargetGroupMissing indicates no target degraded group could be resolved.
+	ErrGPTDegradationTargetGroupMissing = errors.New("no target degraded group configured for account")
+	// ErrGPTDegradationTargetNotUltrafast indicates the target group lacks ultrafast/fast enforcement.
+	ErrGPTDegradationTargetNotUltrafast = errors.New("target degraded group does not enforce openai ultrafast or fast tier")
+	// ErrGPTDegradationAlreadyDegraded indicates the account is already in degraded state.
+	ErrGPTDegradationAlreadyDegraded = errors.New("account is already marked degraded")
+	// ErrGPTDegradationNotDegraded indicates manual restore was requested for a non-degraded account.
+	ErrGPTDegradationNotDegraded = errors.New("account is not in degraded state")
+	// ErrGPTDegradationRestoreGroupsEmpty indicates no restore target groups were supplied or recorded.
+	ErrGPTDegradationRestoreGroupsEmpty = errors.New("no restore group ids provided or recorded in origin_group_ids")
+)
+
+// GPTDegradationConfig controls periodic probing, passive trigger thresholds,
+// and one-way migration target group mappings for ChatGPT OAuth degradation
+// detection.
+type GPTDegradationConfig struct {
+	Enabled                        bool            `json:"enabled"`
+	GroupMappings                  map[int64]int64 `json:"group_mappings"`
+	DefaultDegradedGroupID         int64           `json:"default_degraded_group_id"`
+	ProbeModel                     string          `json:"probe_model"`
+	ProbeReasoningEffort           string          `json:"probe_reasoning_effort"`
+	ProbeIntervalMinutes           int             `json:"probe_interval_minutes"`
+	ProbeConcurrency               int             `json:"probe_concurrency"`
+	ProbeTimeoutSeconds            int             `json:"probe_timeout_seconds"`
+	MinReasoningTokens             int             `json:"min_reasoning_tokens"`
+	DegradeThreshold               int             `json:"degrade_threshold"`
+	PassiveTriggerEnabled          bool            `json:"passive_trigger_enabled"`
+	PassiveTriggerMinInputTokens   int             `json:"passive_trigger_min_input_tokens"`
+	PassiveTriggerStreak           int             `json:"passive_trigger_streak"`
+	PerAccountProbeCooldownMinutes int             `json:"per_account_probe_cooldown_minutes"`
+	RequireTargetUltrafast         bool            `json:"require_target_ultrafast"`
+}
+
+// DefaultGPTDegradationConfig returns safe production defaults. Detection starts
+// disabled until an operator configures target degraded group mappings.
+func DefaultGPTDegradationConfig() *GPTDegradationConfig {
+	return &GPTDegradationConfig{
+		Enabled:                        false,
+		GroupMappings:                  make(map[int64]int64),
+		DefaultDegradedGroupID:         0,
+		ProbeModel:                     defaultGPTDegradationProbeModel,
+		ProbeReasoningEffort:           defaultGPTDegradationReasoningEffort,
+		ProbeIntervalMinutes:           defaultGPTDegradationIntervalMinutes,
+		ProbeConcurrency:               defaultGPTDegradationConcurrency,
+		ProbeTimeoutSeconds:            defaultGPTDegradationTimeoutSeconds,
+		MinReasoningTokens:             defaultGPTDegradationMinReasoningTokens,
+		DegradeThreshold:               defaultGPTDegradationThreshold,
+		PassiveTriggerEnabled:          true,
+		PassiveTriggerMinInputTokens:   defaultGPTDegradationPassiveMinInput,
+		PassiveTriggerStreak:           defaultGPTDegradationPassiveStreak,
+		PerAccountProbeCooldownMinutes: defaultGPTDegradationCooldownMinutes,
+		RequireTargetUltrafast:         true,
+	}
+}
+
+// Clone returns a deep copy of GPTDegradationConfig.
+func (c *GPTDegradationConfig) Clone() *GPTDegradationConfig {
+	if c == nil {
+		return DefaultGPTDegradationConfig()
+	}
+	cp := *c
+	cp.GroupMappings = make(map[int64]int64, len(c.GroupMappings))
+	for k, v := range c.GroupMappings {
+		cp.GroupMappings[k] = v
+	}
+	return &cp
+}
+
+// Normalize fills empty/zero fields with defaults and clamps numeric settings
+// into their allowed operational bounds.
+func (c *GPTDegradationConfig) Normalize() *GPTDegradationConfig {
+	if c == nil {
+		return DefaultGPTDegradationConfig()
+	}
+	if c.GroupMappings == nil {
+		c.GroupMappings = make(map[int64]int64)
+	}
+
+	c.ProbeModel = strings.TrimSpace(c.ProbeModel)
+	if c.ProbeModel == "" {
+		c.ProbeModel = defaultGPTDegradationProbeModel
+	}
+
+	c.ProbeReasoningEffort = strings.ToLower(strings.TrimSpace(c.ProbeReasoningEffort))
+	switch c.ProbeReasoningEffort {
+	case "medium", "high", "xhigh":
+	default:
+		c.ProbeReasoningEffort = defaultGPTDegradationReasoningEffort
+	}
+
+	if c.ProbeIntervalMinutes <= 0 {
+		c.ProbeIntervalMinutes = defaultGPTDegradationIntervalMinutes
+	} else if c.ProbeIntervalMinutes < minGPTDegradationIntervalMinutes {
+		c.ProbeIntervalMinutes = minGPTDegradationIntervalMinutes
+	}
+
+	if c.ProbeConcurrency <= 0 {
+		c.ProbeConcurrency = defaultGPTDegradationConcurrency
+	} else if c.ProbeConcurrency < minGPTDegradationConcurrency {
+		c.ProbeConcurrency = minGPTDegradationConcurrency
+	} else if c.ProbeConcurrency > maxGPTDegradationConcurrency {
+		c.ProbeConcurrency = maxGPTDegradationConcurrency
+	}
+
+	if c.ProbeTimeoutSeconds <= 0 {
+		c.ProbeTimeoutSeconds = defaultGPTDegradationTimeoutSeconds
+	} else if c.ProbeTimeoutSeconds < minGPTDegradationTimeoutSeconds {
+		c.ProbeTimeoutSeconds = minGPTDegradationTimeoutSeconds
+	} else if c.ProbeTimeoutSeconds > maxGPTDegradationTimeoutSeconds {
+		c.ProbeTimeoutSeconds = maxGPTDegradationTimeoutSeconds
+	}
+
+	if c.MinReasoningTokens < 0 {
+		c.MinReasoningTokens = defaultGPTDegradationMinReasoningTokens
+	}
+
+	if c.DegradeThreshold <= 0 {
+		c.DegradeThreshold = defaultGPTDegradationThreshold
+	} else if c.DegradeThreshold < minGPTDegradationThreshold {
+		c.DegradeThreshold = minGPTDegradationThreshold
+	} else if c.DegradeThreshold > maxGPTDegradationThreshold {
+		c.DegradeThreshold = maxGPTDegradationThreshold
+	}
+
+	if c.PassiveTriggerMinInputTokens < 0 {
+		c.PassiveTriggerMinInputTokens = defaultGPTDegradationPassiveMinInput
+	}
+	if c.PassiveTriggerStreak <= 0 {
+		c.PassiveTriggerStreak = defaultGPTDegradationPassiveStreak
+	}
+	if c.PerAccountProbeCooldownMinutes < 0 {
+		c.PerAccountProbeCooldownMinutes = defaultGPTDegradationCooldownMinutes
+	}
+
+	return c
+}
+
+// Validate checks configuration constraints and returns a descriptive error if
+// any field is out of range or inconsistent.
+func (c *GPTDegradationConfig) Validate() error {
+	if c == nil {
+		return errors.New("gpt degradation config is nil")
+	}
+	if strings.TrimSpace(c.ProbeModel) == "" {
+		return errors.New("probe_model must not be empty")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.ProbeReasoningEffort)) {
+	case "medium", "high", "xhigh":
+	default:
+		return fmt.Errorf("probe_reasoning_effort %q must be one of medium, high, xhigh", c.ProbeReasoningEffort)
+	}
+	if c.ProbeIntervalMinutes < minGPTDegradationIntervalMinutes {
+		return fmt.Errorf("probe_interval_minutes must be >= %d", minGPTDegradationIntervalMinutes)
+	}
+	if c.ProbeConcurrency < minGPTDegradationConcurrency || c.ProbeConcurrency > maxGPTDegradationConcurrency {
+		return fmt.Errorf("probe_concurrency must be between %d and %d", minGPTDegradationConcurrency, maxGPTDegradationConcurrency)
+	}
+	if c.ProbeTimeoutSeconds < minGPTDegradationTimeoutSeconds || c.ProbeTimeoutSeconds > maxGPTDegradationTimeoutSeconds {
+		return fmt.Errorf("probe_timeout_seconds must be between %d and %d", minGPTDegradationTimeoutSeconds, maxGPTDegradationTimeoutSeconds)
+	}
+	if c.MinReasoningTokens < 0 {
+		return errors.New("min_reasoning_tokens must be >= 0")
+	}
+	if c.DegradeThreshold < minGPTDegradationThreshold || c.DegradeThreshold > maxGPTDegradationThreshold {
+		return fmt.Errorf("degrade_threshold must be between %d and %d", minGPTDegradationThreshold, maxGPTDegradationThreshold)
+	}
+	if c.PassiveTriggerMinInputTokens < 0 {
+		return errors.New("passive_trigger_min_input_tokens must be >= 0")
+	}
+	if c.PassiveTriggerStreak < 1 {
+		return errors.New("passive_trigger_streak must be >= 1")
+	}
+	if c.PerAccountProbeCooldownMinutes < 0 {
+		return errors.New("per_account_probe_cooldown_minutes must be >= 0")
+	}
+	if c.DefaultDegradedGroupID < 0 {
+		return errors.New("default_degraded_group_id must be >= 0")
+	}
+	for srcID, dstID := range c.GroupMappings {
+		if srcID <= 0 || dstID <= 0 {
+			return fmt.Errorf("group_mappings contains non-positive group id (%d -> %d)", srcID, dstID)
+		}
+		if srcID == dstID {
+			return fmt.Errorf("group_mappings cannot map group %d to itself", srcID)
+		}
+	}
+	if c.Enabled && len(c.GroupMappings) == 0 && c.DefaultDegradedGroupID <= 0 {
+		return errors.New("enabled gpt degradation detection requires at least one group mapping or default_degraded_group_id")
+	}
+	return nil
+}
+
+// ParseGPTDegradationConfig decodes raw JSON over DefaultGPTDegradationConfig
+// so omitted fields preserve production defaults.
+func ParseGPTDegradationConfig(raw string) (*GPTDegradationConfig, error) {
+	cfg := DefaultGPTDegradationConfig()
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return cfg, nil
+	}
+	if err := json.Unmarshal([]byte(trimmed), cfg); err != nil {
+		return nil, fmt.Errorf("decode gpt_degradation_config: %w", err)
+	}
+	if cfg.GroupMappings == nil {
+		cfg.GroupMappings = make(map[int64]int64)
+	}
+	cfg.ProbeModel = strings.TrimSpace(cfg.ProbeModel)
+	cfg.ProbeReasoningEffort = strings.ToLower(strings.TrimSpace(cfg.ProbeReasoningEffort))
+	return cfg, nil
+}
+
+// GPTDegradationRecord is persisted under accounts.extra["gpt_degradation"].
+type GPTDegradationRecord struct {
+	State                 GPTDegradationState `json:"state"`
+	OriginGroupIDs        []int64             `json:"origin_group_ids,omitempty"`
+	TargetDegradedGroupID int64               `json:"target_degraded_group_id,omitempty"`
+	DegradedAt            *time.Time          `json:"degraded_at,omitempty"`
+	Reason                string              `json:"reason,omitempty"`
+	Evidence              string              `json:"evidence,omitempty"`
+	ConsecutiveFailures   int                 `json:"consecutive_failures"`
+	LastProbeAt           *time.Time          `json:"last_probe_at,omitempty"`
+	LastProbeOutcome      string              `json:"last_probe_outcome,omitempty"`
+	LastReasoningTokens   int                 `json:"last_reasoning_tokens,omitempty"`
+	LastAnswerMatched     bool                `json:"last_answer_matched"`
+	LastModel             string              `json:"last_model,omitempty"`
+	RestoredAt            *time.Time          `json:"restored_at,omitempty"`
+	RestoredBy            string              `json:"restored_by,omitempty"`
+}
+
+// IsDegraded reports whether the record indicates a confirmed degraded account.
+func (r *GPTDegradationRecord) IsDegraded() bool {
+	return r != nil && r.State == GPTDegradationStateDegraded
+}
+
+// Clone returns a deep copy of GPTDegradationRecord.
+func (r *GPTDegradationRecord) Clone() *GPTDegradationRecord {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	if r.OriginGroupIDs != nil {
+		cp.OriginGroupIDs = append([]int64(nil), r.OriginGroupIDs...)
+	}
+	if r.DegradedAt != nil {
+		t := *r.DegradedAt
+		cp.DegradedAt = &t
+	}
+	if r.LastProbeAt != nil {
+		t := *r.LastProbeAt
+		cp.LastProbeAt = &t
+	}
+	if r.RestoredAt != nil {
+		t := *r.RestoredAt
+		cp.RestoredAt = &t
+	}
+	return &cp
+}
+
+// ToExtraPatch encodes the record as an accounts.extra JSONB merge patch under
+// AccountExtraGPTDegradationKey.
+func (r *GPTDegradationRecord) ToExtraPatch() map[string]any {
+	if r == nil {
+		return map[string]any{}
+	}
+	data, err := json.Marshal(r)
+	if err != nil {
+		return map[string]any{AccountExtraGPTDegradationKey: r}
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return map[string]any{AccountExtraGPTDegradationKey: r}
+	}
+	return map[string]any{
+		AccountExtraGPTDegradationKey: obj,
+	}
+}
+
+// ParseGPTDegradationRecord extracts a GPTDegradationRecord from accounts.extra.
+// Returns nil if no degradation record is present or it cannot be decoded.
+func ParseGPTDegradationRecord(extra map[string]any) *GPTDegradationRecord {
+	if len(extra) == 0 {
+		return nil
+	}
+	raw, ok := extra[AccountExtraGPTDegradationKey]
+	if !ok || raw == nil {
+		return nil
+	}
+
+	var rec GPTDegradationRecord
+	switch v := raw.(type) {
+	case *GPTDegradationRecord:
+		if v == nil {
+			return nil
+		}
+		rec = *v.Clone()
+	case GPTDegradationRecord:
+		rec = *v.Clone()
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return nil
+		}
+		if err := json.Unmarshal([]byte(trimmed), &rec); err != nil {
+			return nil
+		}
+	case []byte:
+		if len(v) == 0 {
+			return nil
+		}
+		if err := json.Unmarshal(v, &rec); err != nil {
+			return nil
+		}
+	default:
+		data, err := json.Marshal(v)
+		if err != nil {
+			return nil
+		}
+		if err := json.Unmarshal(data, &rec); err != nil {
+			return nil
+		}
+	}
+
+	switch rec.State {
+	case GPTDegradationStateNormal, GPTDegradationStateSuspect, GPTDegradationStateDegraded:
+	default:
+		rec.State = GPTDegradationStateNormal
+	}
+	return &rec
+}
+
+// GPTDegradationProbeRequest describes a single reasoning probe sent to an
+// OpenAI OAuth account.
+type GPTDegradationProbeRequest struct {
+	Model           string
+	ReasoningEffort string
+	Prompt          string
+	SystemPrompt    string
+	MaxOutputTokens int
+	Timeout         time.Duration
+}
+
+// GPTDegradationProbeResponse captures the upstream text output and reasoning
+// token telemetry returned by the reasoning probe.
+type GPTDegradationProbeResponse struct {
+	OutputText      string
+	ReasoningTokens int
+	InputTokens     int
+	OutputTokens    int
+	Model           string
+	ServiceTier     string
+	Duration        time.Duration
+}
+
+// GPTDegradationCheckResult summarizes the outcome of checking a single account.
+type GPTDegradationCheckResult struct {
+	AccountID           int64                      `json:"account_id"`
+	Trigger             string                     `json:"trigger"`
+	Skipped             bool                       `json:"skipped"`
+	SkipReason          string                     `json:"skip_reason,omitempty"`
+	Outcome             GPTDegradationProbeOutcome `json:"outcome,omitempty"`
+	AnswerMatched       bool                       `json:"answer_matched"`
+	ReasoningTokens     int                        `json:"reasoning_tokens"`
+	ExpectedAnswer      int64                      `json:"expected_answer,omitempty"`
+	ChallengeFamily     string                     `json:"challenge_family,omitempty"`
+	ConsecutiveFailures int                        `json:"consecutive_failures"`
+	State               GPTDegradationState        `json:"state"`
+	Migrated            bool                       `json:"migrated"`
+	OriginGroupIDs      []int64                    `json:"origin_group_ids,omitempty"`
+	TargetGroupID       int64                      `json:"target_group_id,omitempty"`
+	Reason              string                     `json:"reason,omitempty"`
+	Evidence            string                     `json:"evidence,omitempty"`
+	Model               string                     `json:"model,omitempty"`
+	DurationMs          int64                      `json:"duration_ms,omitempty"`
+}
+
+// GPTDegradationSweepSummary aggregates the results of a background sweep pass.
+type GPTDegradationSweepSummary struct {
+	StartedAt  time.Time `json:"started_at"`
+	FinishedAt time.Time `json:"finished_at"`
+	Candidates int       `json:"candidates"`
+	Probed     int       `json:"probed"`
+	Passed     int       `json:"passed"`
+	Suspect    int       `json:"suspect"`
+	Migrated   int       `json:"migrated"`
+	Errors     int       `json:"errors"`
+	Skipped    int       `json:"skipped"`
+}
+
+// GPTDegradationMigrationRepo defines narrow atomic persistence operations for
+// degradation tracking and account-group migration without altering existing
+// AccountRepository mocks.
+type GPTDegradationMigrationRepo interface {
+	MigrateAccountGroupsAtomic(ctx context.Context, accountID int64, removeGroupIDs, addGroupIDs []int64, extraPatch map[string]any) ([]int64, error)
+	UpdateAccountDegradationExtra(ctx context.Context, accountID int64, record *GPTDegradationRecord) error
+	ListOpenAIOAuthDegradationCandidates(ctx context.Context) ([]*Account, error)
+	ListDegradedOpenAIAccounts(ctx context.Context) ([]*Account, error)
+}
+
+// GPTDegradationAccountReader fetches a single account by ID. Already satisfied
+// by AccountRepository.
+type GPTDegradationAccountReader interface {
+	GetByID(ctx context.Context, id int64) (*Account, error)
+}
+
+// GPTDegradationProbeExecutor executes a reasoning probe against a specific
+// ChatGPT OAuth account.
+type GPTDegradationProbeExecutor interface {
+	ExecuteReasoningProbe(ctx context.Context, account *Account, req GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error)
+}
+
+// GPTDegradationGroupReader fetches lightweight group metadata. Already
+// satisfied by GroupRepository.
+type GPTDegradationGroupReader interface {
+	GetByIDLite(ctx context.Context, id int64) (*Group, error)
+}
+
+// GPTDegradationConfigProvider returns the current effective configuration.
+type GPTDegradationConfigProvider func(ctx context.Context) *GPTDegradationConfig
+
+var (
+	globalGPTDegradationCheckHook         atomic.Pointer[func(result string)]
+	globalGPTDegradedMigrationHook        atomic.Pointer[func(direction, trigger string)]
+	globalGPTDegradedAccountsSnapshotHook atomic.Pointer[func(counts map[string]int)]
+)
+
+// SetGPTDegradationCheckHook registers an optional process-wide callback invoked
+// whenever a reasoning probe completes with a classified result
+// ("pass", "fail_answer", "fail_reasoning_truncated", "error").
+func SetGPTDegradationCheckHook(fn func(result string)) {
+	if fn == nil {
+		globalGPTDegradationCheckHook.Store(nil)
+		return
+	}
+	globalGPTDegradationCheckHook.Store(&fn)
+}
+
+// NotifyGPTDegradationCheck invokes the process-wide probe result hook if set.
+func NotifyGPTDegradationCheck(result string) {
+	if fnPtr := globalGPTDegradationCheckHook.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)(result)
+	}
+}
+
+// SetGPTDegradedMigrationHook registers an optional process-wide callback
+// invoked whenever an account is migrated to a degraded group or manually
+// restored ("to_degraded"/"manual_restore", trigger).
+func SetGPTDegradedMigrationHook(fn func(direction, trigger string)) {
+	if fn == nil {
+		globalGPTDegradedMigrationHook.Store(nil)
+		return
+	}
+	globalGPTDegradedMigrationHook.Store(&fn)
+}
+
+// NotifyGPTDegradedMigration invokes the process-wide migration hook if set.
+func NotifyGPTDegradedMigration(direction, trigger string) {
+	if fnPtr := globalGPTDegradedMigrationHook.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)(direction, trigger)
+	}
+}
+
+// SetGPTDegradedAccountsSnapshotHook registers an optional process-wide callback
+// invoked with per-plan_type degraded account counts.
+func SetGPTDegradedAccountsSnapshotHook(fn func(counts map[string]int)) {
+	if fn == nil {
+		globalGPTDegradedAccountsSnapshotHook.Store(nil)
+		return
+	}
+	globalGPTDegradedAccountsSnapshotHook.Store(&fn)
+}
+
+// NotifyGPTDegradedAccountsSnapshot invokes the degraded account snapshot hook if set.
+func NotifyGPTDegradedAccountsSnapshot(counts map[string]int) {
+	if fnPtr := globalGPTDegradedAccountsSnapshotHook.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)(counts)
+	}
+}

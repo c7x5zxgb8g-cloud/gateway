@@ -191,6 +191,9 @@ func runMainServer() {
 			}
 		}()
 	}
+	if app.GPTDegradation != nil {
+		app.GPTDegradation.Start(context.Background())
+	}
 	if app.PoolMetricsCollector != nil {
 		app.PoolMetricsCollector.Start(context.Background())
 	}

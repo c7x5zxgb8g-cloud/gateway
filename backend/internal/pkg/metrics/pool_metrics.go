@@ -24,6 +24,9 @@ const (
 	MetricProxyASNBreakerOpen         = "sub2api_proxy_asn_breaker_open"
 	MetricCredentialCryptoErrorsTotal = "sub2api_credential_crypto_errors_total"
 	MetricUpstreamRequestDurationSecs = "sub2api_upstream_request_duration_seconds"
+	MetricGPTDegradationChecksTotal   = "sub2api_gpt_degradation_checks_total"
+	MetricGPTDegradedMigrationsTotal  = "sub2api_gpt_degraded_migrations_total"
+	MetricGPTDegradedAccountsTotal    = "sub2api_gpt_degraded_accounts_total"
 	UnknownLabelValue                 = "unknown"
 	MetricsHeaderToken                = "X-Metrics-Token"
 	defaultMetricsReadHeaderTimeout   = 5 * time.Second
@@ -83,10 +86,14 @@ type PoolMetrics struct {
 	proxyASNBreakerOpen         *prometheus.GaugeVec
 	credentialCryptoErrorsTotal *prometheus.CounterVec
 	upstreamRequestDuration     *prometheus.HistogramVec
+	gptDegradationChecksTotal   *prometheus.CounterVec
+	gptDegradedMigrationsTotal  *prometheus.CounterVec
+	gptDegradedAccountsTotal    *prometheus.GaugeVec
 
-	snapshotMu      sync.Mutex
-	prevAccountKeys map[PoolAccountKey]struct{}
-	prevRatioKeys   map[poolTierKey]struct{}
+	snapshotMu           sync.Mutex
+	prevAccountKeys      map[PoolAccountKey]struct{}
+	prevRatioKeys        map[poolTierKey]struct{}
+	prevDegradedPlanKeys map[string]struct{}
 }
 
 var (
@@ -121,7 +128,7 @@ func DefaultRegistry() *prometheus.Registry {
 	return defaultRegistry
 }
 
-// NewPoolMetrics constructs and registers all 10 low-cardinality pool metrics
+// NewPoolMetrics constructs and registers all 13 low-cardinality pool metrics
 // on reg. If reg is nil, a dedicated prometheus.NewRegistry() is created and
 // exposed via (*PoolMetrics).Gatherer().
 func NewPoolMetrics(reg prometheus.Registerer) (*PoolMetrics, error) {
@@ -179,8 +186,21 @@ func NewPoolMetrics(reg prometheus.Registerer) (*PoolMetrics, error) {
 			Help:    "Upstream LLM request duration in seconds by platform, model bucket, and HTTP status class.",
 			Buckets: buckets,
 		}, []string{"platform", "model_bucket", "status_class"}),
-		prevAccountKeys: make(map[PoolAccountKey]struct{}),
-		prevRatioKeys:   make(map[poolTierKey]struct{}),
+		gptDegradationChecksTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: MetricGPTDegradationChecksTotal,
+			Help: "Total number of GPT OAuth degradation probe checks by result (pass, fail_answer, fail_reasoning_truncated, error).",
+		}, []string{"result"}),
+		gptDegradedMigrationsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: MetricGPTDegradedMigrationsTotal,
+			Help: "Total number of GPT OAuth degradation group migrations by direction and trigger.",
+		}, []string{"direction", "trigger"}),
+		gptDegradedAccountsTotal: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: MetricGPTDegradedAccountsTotal,
+			Help: "Current number of degraded GPT OAuth accounts grouped by plan_type.",
+		}, []string{"plan_type"}),
+		prevAccountKeys:      make(map[PoolAccountKey]struct{}),
+		prevRatioKeys:        make(map[poolTierKey]struct{}),
+		prevDegradedPlanKeys: make(map[string]struct{}),
 	}
 
 	collectors := m.collectors()
@@ -214,6 +234,9 @@ func (m *PoolMetrics) collectors() []prometheus.Collector {
 		m.proxyASNBreakerOpen,
 		m.credentialCryptoErrorsTotal,
 		m.upstreamRequestDuration,
+		m.gptDegradationChecksTotal,
+		m.gptDegradedMigrationsTotal,
+		m.gptDegradedAccountsTotal,
 	}
 }
 
@@ -395,6 +418,59 @@ func (m *PoolMetrics) ObserveUpstreamRequestDuration(platform, modelBucket strin
 		normalizeLabel(modelBucket),
 		StatusClass(statusCode),
 	).Observe(secs)
+}
+
+// IncGPTDegradationCheck increments sub2api_gpt_degradation_checks_total.
+func (m *PoolMetrics) IncGPTDegradationCheck(result string) {
+	if m == nil {
+		return
+	}
+	m.gptDegradationChecksTotal.WithLabelValues(normalizeLabel(result)).Inc()
+}
+
+// IncGPTDegradedMigration increments sub2api_gpt_degraded_migrations_total.
+func (m *PoolMetrics) IncGPTDegradedMigration(direction, trigger string) {
+	if m == nil {
+		return
+	}
+	m.gptDegradedMigrationsTotal.WithLabelValues(
+		normalizeLabel(direction),
+		normalizeLabel(trigger),
+	).Inc()
+}
+
+// SetGPTDegradedAccountsSnapshot replaces the sub2api_gpt_degraded_accounts_total
+// gauge values per plan_type. Stale plan_type buckets from previous snapshots
+// (or buckets with non-positive counts) are deleted so metrics never retain
+// stale values.
+func (m *PoolMetrics) SetGPTDegradedAccountsSnapshot(counts map[string]int) {
+	if m == nil {
+		return
+	}
+
+	aggregated := make(map[string]int, len(counts))
+	for rawPlanType, count := range counts {
+		if count <= 0 {
+			continue
+		}
+		planType := strings.ToLower(normalizeLabel(rawPlanType))
+		aggregated[planType] += count
+	}
+
+	m.snapshotMu.Lock()
+	defer m.snapshotMu.Unlock()
+
+	newKeys := make(map[string]struct{}, len(aggregated))
+	for planType, count := range aggregated {
+		m.gptDegradedAccountsTotal.WithLabelValues(planType).Set(float64(count))
+		newKeys[planType] = struct{}{}
+	}
+	for oldKey := range m.prevDegradedPlanKeys {
+		if _, ok := newKeys[oldKey]; !ok {
+			m.gptDegradedAccountsTotal.DeleteLabelValues(oldKey)
+		}
+	}
+	m.prevDegradedPlanKeys = newKeys
 }
 
 // StatusClass normalizes an HTTP status code into a low-cardinality class label.

@@ -903,7 +903,9 @@ var ProviderSet = wire.NewSet(
 	NewAnnouncementService,
 	ProvideAdminService,
 	ProvideGatewayService,
-	NewOpenAIGatewayService,
+	ProvideOpenAIGatewayService,
+	ProvideGPTDegradationProbeExecutor,
+	ProvideGPTDegradationService,
 	ProvideImageStorageSettingService,
 	ProvideImageTaskService,
 	ProvideBatchImageModelPricingResolver,
@@ -1228,6 +1230,88 @@ func ProvideGatewayService(
 	svc.SetQuotaWindowStore(quotaWindowStore)
 	svc.SetBucketRPMCache(bucketRPMCache)
 	svc.SetAntigravityImageConcurrencyCache(antigravityImageConcurrency)
+	return svc
+}
+
+// ProvideGPTDegradationProbeExecutor wires the ChatGPT OAuth Codex reasoning
+// probe executor routed exclusively through HTTPUpstream.DoWithTLS.
+func ProvideGPTDegradationProbeExecutor(
+	tokenProvider *OpenAITokenProvider,
+	httpUpstream HTTPUpstream,
+	tlsFPProfileService *TLSFingerprintProfileService,
+) GPTDegradationProbeExecutor {
+	return NewOpenAICodexDegradationProbeExecutor(tokenProvider, httpUpstream, tlsFPProfileService)
+}
+
+// ProvideGPTDegradationService wires the GPT OAuth degradation detection and
+// one-way Ultrafast group migration service with live SettingService config.
+func ProvideGPTDegradationService(
+	accountRepo AccountRepository,
+	migrationRepo GPTDegradationMigrationRepo,
+	groupRepo GroupRepository,
+	probeExecutor GPTDegradationProbeExecutor,
+	settingService *SettingService,
+) *GPTDegradationService {
+	var cfgProvider GPTDegradationConfigProvider
+	if settingService != nil {
+		cfgProvider = settingService.GetGPTDegradationConfig
+	}
+	return NewGPTDegradationService(accountRepo, migrationRepo, groupRepo, probeExecutor, cfgProvider)
+}
+
+// ProvideOpenAIGatewayService wires optional PR-7 passive degradation telemetry
+// into OpenAIGatewayService while keeping NewOpenAIGatewayService compatible
+// with existing unit tests.
+func ProvideOpenAIGatewayService(
+	accountRepo AccountRepository,
+	usageLogRepo UsageLogRepository,
+	usageBillingRepo UsageBillingRepository,
+	userRepo UserRepository,
+	userSubRepo UserSubscriptionRepository,
+	userGroupRateRepo UserGroupRateRepository,
+	cache GatewayCache,
+	cfg *config.Config,
+	schedulerSnapshot *SchedulerSnapshotService,
+	concurrencyService *ConcurrencyService,
+	billingService *BillingService,
+	rateLimitService *RateLimitService,
+	billingCacheService *BillingCacheService,
+	httpUpstream HTTPUpstream,
+	deferredService *DeferredService,
+	openAITokenProvider *OpenAITokenProvider,
+	grokTokenProvider *GrokTokenProvider,
+	resolver *ModelPricingResolver,
+	channelService *ChannelService,
+	balanceNotifyService *BalanceNotifyService,
+	settingService *SettingService,
+	userPlatformQuotaRepo UserPlatformQuotaRepository,
+	gptDegradationService *GPTDegradationService,
+) *OpenAIGatewayService {
+	svc := NewOpenAIGatewayService(
+		accountRepo,
+		usageLogRepo,
+		usageBillingRepo,
+		userRepo,
+		userSubRepo,
+		userGroupRateRepo,
+		cache,
+		cfg,
+		schedulerSnapshot,
+		concurrencyService,
+		billingService,
+		rateLimitService,
+		billingCacheService,
+		httpUpstream,
+		deferredService,
+		openAITokenProvider,
+		grokTokenProvider,
+		resolver,
+		channelService,
+		balanceNotifyService,
+		settingService,
+		userPlatformQuotaRepo,
+	)
+	svc.SetGPTDegradationService(gptDegradationService)
 	return svc
 }
 

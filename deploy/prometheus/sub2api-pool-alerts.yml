@@ -17,6 +17,9 @@
 #   - sub2api_account_ban_events_total{platform, asn, ban_type}
 #   - sub2api_credential_crypto_errors_total{op, key_version}
 #   - sub2api_egress_client_evictions_total{reason}
+#   - sub2api_gpt_degradation_checks_total{result}
+#   - sub2api_gpt_degraded_migrations_total{direction, trigger}
+#   - sub2api_gpt_degraded_accounts_total{plan_type}
 # =============================================================================
 
 groups:
@@ -190,3 +193,30 @@ groups:
             (ulimit -n) before raising the client pool cap.
             3) Verify stale or quarantined account clients are being evicted
             cleanly on quarantine/proxy rotation.
+
+      - alert: Sub2APIGPTDegradationSpike
+        expr: increase(sub2api_gpt_degraded_migrations_total{direction="to_degraded"}[30m]) >= 3
+        for: 0m
+        labels:
+          severity: warning
+          priority: P1
+          component: gpt_degradation
+        annotations:
+          summary: >-
+            GPT OAuth degradation migration spike (trigger={{ $labels.trigger }})
+          description: >-
+            {{ $value | printf "%.0f" }} ChatGPT OAuth account(s) were one-way
+            migrated to the Ultrafast degraded group within 30m
+            (direction={{ $labels.direction }}, trigger={{ $labels.trigger }}).
+            Affected accounts remain isolated in the degraded group and will
+            NOT auto-restore to normal groups.
+          runbook: >-
+            1) Review degraded accounts via the admin GPT degradation list/status
+            endpoints and inspect each account's extra.gpt_degradation evidence
+            (last_probe_outcome, last_reasoning_tokens, last_model, reason).
+            2) Correlate affected accounts with their bound proxy ASN/subnet
+            and recent upstream OpenAI/Codex incidents to determine whether the
+            degradation is proxy-IP risk-control related or upstream-wide.
+            3) Because degradation migration is strictly one-way (no auto-recovery),
+            verify proxy cleanliness and manually re-probe affected accounts
+            before performing manual admin restoration back to origin groups.

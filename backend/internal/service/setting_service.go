@@ -129,6 +129,8 @@ type SettingService struct {
 	antigravityUAVersionSF       singleflight.Group
 	antigravityProtocolSpecCache atomic.Value // *cachedAntigravityProtocolSpec
 	antigravityProtocolSpecSF    singleflight.Group
+	gptDegradationConfigCache    atomic.Value // *cachedGPTDegradationConfig
+	gptDegradationConfigSF       singleflight.Group
 	openAICodexUACache          atomic.Value // *cachedOpenAICodexUserAgent
 	openAICodexUASF             singleflight.Group
 	openAICodexVersionCache     atomic.Value // *cachedOpenAICodexClientVersion

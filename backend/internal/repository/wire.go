@@ -79,6 +79,7 @@ var ProviderSet = wire.NewSet(
 	ProvideAccountLifecycleRepository,
 	ProvideASNAccountQuarantineRepo,
 	ProvideOAuthRefreshDueRepository,
+	ProvideGPTDegradationMigrationRepo,
 	ProvideAdminAccountRepository,
 	NewScheduledTestPlanRepository,   // 定时测试计划仓储
 	NewScheduledTestResultRepository, // 定时测试结果仓储
@@ -310,6 +311,16 @@ func ProvideASNAccountQuarantineRepo(r service.AccountLifecycleRepository) servi
 // from the concrete AccountRepository implementation without expanding AccountRepository.
 func ProvideOAuthRefreshDueRepository(r service.AccountRepository) service.OAuthRefreshDueRepository {
 	if repo, ok := r.(service.OAuthRefreshDueRepository); ok {
+		return repo
+	}
+	return nil
+}
+
+// ProvideGPTDegradationMigrationRepo exposes atomic account-group migration and
+// GPT degradation queries from the concrete AccountRepository implementation
+// without expanding AccountRepository.
+func ProvideGPTDegradationMigrationRepo(r service.AccountRepository) service.GPTDegradationMigrationRepo {
+	if repo, ok := r.(service.GPTDegradationMigrationRepo); ok {
 		return repo
 	}
 	return nil

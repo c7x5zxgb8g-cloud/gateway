@@ -6,6 +6,15 @@ func (s *OpenAIGatewayService) SetPluginManager(manager *PluginManager) {
 	s.pluginManager = manager
 }
 
+// SetGPTDegradationService attaches the optional GPT OAuth degradation service
+// used for passive reasoning_tokens telemetry on real production responses.
+func (s *OpenAIGatewayService) SetGPTDegradationService(svc *GPTDegradationService) {
+	if s == nil {
+		return
+	}
+	s.gptDegradationService = svc
+}
+
 // doOpenAIUpstream 只在 OpenAI OAuth 能力绑定已启用时把真实请求交给插件。
 // 插件返回标准 http.Response，响应解析、错误映射、SSE 和计费仍由现有核心链处理。
 func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
