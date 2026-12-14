@@ -258,7 +258,7 @@ func TestGPTDegradationHandler_All6Endpoints(t *testing.T) {
 	})
 
 	t.Run("PUT /config saves valid config with ultrafast target group", func(t *testing.T) {
-		body := `{"enabled":true,"group_mappings":{"10":20},"probe_model":"gpt-5.4","probe_reasoning_effort":"high","min_reasoning_tokens":650,"require_target_ultrafast":true}`
+		body := `{"enabled":true,"group_mappings":{"10":20},"probe_model":"gpt-5.4","probe_reasoning_effort":"high","min_reasoning_tokens":650,"require_target_ultrafast":true,"dubias_enabled":true,"dubias_mode":"cascade","dubias_sample_count":3}`
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/openai/degradation/config", bytes.NewBufferString(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -268,6 +268,9 @@ func TestGPTDegradationHandler_All6Endpoints(t *testing.T) {
 		require.True(t, settingStub.saved.Enabled)
 		require.Equal(t, map[int64]int64{10: 20}, settingStub.saved.GroupMappings)
 		require.Equal(t, 650, settingStub.saved.MinReasoningTokens)
+		require.True(t, settingStub.saved.DubiasEnabled)
+		require.Equal(t, service.GPTDegradationDubiasModeCascade, settingStub.saved.DubiasMode)
+		require.Equal(t, 3, settingStub.saved.DubiasSampleCount)
 	})
 
 	t.Run("GET /accounts lists degraded accounts with record metadata", func(t *testing.T) {

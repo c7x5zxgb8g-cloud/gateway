@@ -67,6 +67,14 @@ func WithGPTDegradationLoopTick(d time.Duration) GPTDegradationServiceOption {
 	}
 }
 
+// WithGPTDegradationDubiasVerifier attaches a Dubias model-identity fingerprint
+// verifier used for dual verification alongside reasoning probes.
+func WithGPTDegradationDubiasVerifier(verifier GPTDegradationDubiasVerifier) GPTDegradationServiceOption {
+	return func(s *GPTDegradationService) {
+		s.dubiasVerifier = verifier
+	}
+}
+
 // GPTDegradationService detects reasoning degradation on ChatGPT OAuth
 // (Plus/Team/Pro) accounts via clean-room mathematical reasoning probes and
 // passive telemetry triggers, and performs strictly one-way atomic migrations
@@ -80,6 +88,7 @@ type GPTDegradationService struct {
 	migrationRepo  GPTDegradationMigrationRepo
 	groupReader    GPTDegradationGroupReader
 	probeExecutor  GPTDegradationProbeExecutor
+	dubiasVerifier GPTDegradationDubiasVerifier
 	configProvider GPTDegradationConfigProvider
 
 	proxyQPS     float64
@@ -434,7 +443,9 @@ func (s *GPTDegradationService) RunSweepOnce(ctx context.Context) (*GPTDegradati
 				switch res.Outcome {
 				case GPTDegradationProbeOutcomePass:
 					summary.Passed++
-				case GPTDegradationProbeOutcomeFailAnswer, GPTDegradationProbeOutcomeFailReasoningTruncated:
+				case GPTDegradationProbeOutcomeFailAnswer,
+					GPTDegradationProbeOutcomeFailReasoningTruncated,
+					GPTDegradationProbeOutcomeFailFingerprint:
 					if res.Migrated {
 						summary.Migrated++
 					} else {
@@ -539,31 +550,353 @@ func (s *GPTDegradationService) CheckAccount(
 	}
 
 	probeTimeout := time.Duration(cfg.ProbeTimeoutSeconds) * time.Second
-	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-
 	var proxyID int64
 	if acc.ProxyID != nil {
 		proxyID = *acc.ProxyID
 	}
-	if err := s.proxyLimiter.Wait(probeCtx, proxyID); err != nil {
-		return s.handleTransientProbeError(ctx, acc, existing, cfg, trigger, err), nil
+
+	s.recordProbeAttempt(accountID, s.now())
+	primaryRun, probeErr := s.runSingleReasoningProbe(ctx, acc, proxyID, cfg, probeTimeout)
+	if probeErr != nil {
+		return s.handleTransientProbeError(ctx, acc, existing, cfg, trigger, probeErr), nil
 	}
 
-	now := s.now()
-	s.recordProbeAttempt(accountID, now)
+	dubiasActive := cfg.DubiasEnabled && s.dubiasVerifier != nil
+	runDubias := func(observedModel string) *GPTDegradationDubiasResult {
+		if !dubiasActive {
+			return nil
+		}
+		return s.dubiasVerifier.VerifyModelFingerprint(
+			ctx,
+			acc,
+			cfg,
+			observedModel,
+			func(pCtx context.Context, pReq GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
+				return s.executeRateLimitedProbe(pCtx, acc, proxyID, pReq)
+			},
+		)
+	}
 
+	persistNormal := func(
+		run *singleReasoningProbeRun,
+		answerMatched bool,
+		dubiasRes *GPTDegradationDubiasResult,
+		extraDurationMs int64,
+	) (*GPTDegradationCheckResult, error) {
+		probeAt := s.now()
+		rec := nextRecordBase(existing)
+		rec.State = GPTDegradationStateNormal
+		rec.ConsecutiveFailures = 0
+		rec.Reason = ""
+		rec.Evidence = ""
+		rec.LastProbeAt = &probeAt
+		rec.LastProbeOutcome = string(GPTDegradationProbeOutcomePass)
+		rec.LastReasoningTokens = run.resp.ReasoningTokens
+		rec.LastAnswerMatched = answerMatched
+		rec.LastModel = run.modelUsed
+		applyDubiasResultToRecord(rec, dubiasRes)
+
+		if err := s.migrationRepo.UpdateAccountDegradationExtra(ctx, accountID, rec); err != nil {
+			return nil, fmt.Errorf("persist passed gpt degradation probe for account %d: %w", accountID, err)
+		}
+		s.resetPassiveStreak(accountID)
+
+		res := newBaseCheckResult(accountID, trigger, targetGroupID, run, GPTDegradationProbeOutcomePass, answerMatched, extraDurationMs)
+		res.State = GPTDegradationStateNormal
+		res.ConsecutiveFailures = 0
+		applyDubiasResultToCheckResult(res, cfg.DubiasMode, dubiasRes)
+		return res, nil
+	}
+
+	persistSuspect := func(
+		run *singleReasoningProbeRun,
+		outcome GPTDegradationProbeOutcome,
+		newFailures int,
+		evalReason string,
+		evidence string,
+		dubiasRes *GPTDegradationDubiasResult,
+		extraDurationMs int64,
+	) (*GPTDegradationCheckResult, error) {
+		probeAt := s.now()
+		rec := nextRecordBase(existing)
+		rec.State = GPTDegradationStateSuspect
+		rec.ConsecutiveFailures = newFailures
+		rec.Reason = evalReason
+		rec.Evidence = evidence
+		rec.LastProbeAt = &probeAt
+		rec.LastProbeOutcome = string(outcome)
+		rec.LastReasoningTokens = run.resp.ReasoningTokens
+		rec.LastAnswerMatched = run.answerMatched
+		rec.LastModel = run.modelUsed
+		applyDubiasResultToRecord(rec, dubiasRes)
+
+		if err := s.migrationRepo.UpdateAccountDegradationExtra(ctx, accountID, rec); err != nil {
+			return nil, fmt.Errorf("persist suspect gpt degradation state for account %d: %w", accountID, err)
+		}
+
+		res := newBaseCheckResult(accountID, trigger, targetGroupID, run, outcome, run.answerMatched, extraDurationMs)
+		res.State = GPTDegradationStateSuspect
+		res.ConsecutiveFailures = newFailures
+		res.Reason = evalReason
+		res.Evidence = evidence
+		applyDubiasResultToCheckResult(res, cfg.DubiasMode, dubiasRes)
+		return res, nil
+	}
+
+	persistDegraded := func(
+		run *singleReasoningProbeRun,
+		outcome GPTDegradationProbeOutcome,
+		newFailures int,
+		evalReason string,
+		evidence string,
+		dubiasRes *GPTDegradationDubiasResult,
+		extraDurationMs int64,
+	) (*GPTDegradationCheckResult, error) {
+		probeAt := s.now()
+		originSnapshot := accountGroupIDs(acc)
+		rec := nextRecordBase(existing)
+		rec.State = GPTDegradationStateDegraded
+		rec.OriginGroupIDs = originSnapshot
+		rec.TargetDegradedGroupID = targetGroupID
+		rec.DegradedAt = &probeAt
+		rec.ConsecutiveFailures = newFailures
+		rec.Reason = evalReason
+		rec.Evidence = evidence
+		rec.LastProbeAt = &probeAt
+		rec.LastProbeOutcome = string(outcome)
+		rec.LastReasoningTokens = run.resp.ReasoningTokens
+		rec.LastAnswerMatched = run.answerMatched
+		rec.LastModel = run.modelUsed
+		applyDubiasResultToRecord(rec, dubiasRes)
+
+		txOriginGroupIDs, migErr := s.migrationRepo.MigrateAccountGroupsAtomic(
+			ctx,
+			accountID,
+			removeGroupIDs,
+			[]int64{targetGroupID},
+			rec.ToExtraPatch(),
+		)
+		if migErr != nil {
+			return nil, fmt.Errorf("atomic migration to degraded group %d for account %d: %w", targetGroupID, accountID, migErr)
+		}
+
+		finalOrigin := originSnapshot
+		if len(txOriginGroupIDs) > 0 {
+			finalOrigin = dedupePositiveInt64s(txOriginGroupIDs)
+			if !slices.Equal(finalOrigin, originSnapshot) {
+				rec.OriginGroupIDs = finalOrigin
+				if updateErr := s.migrationRepo.UpdateAccountDegradationExtra(ctx, accountID, rec); updateErr != nil {
+					logger.L().Warn(
+						"failed to reconcile origin_group_ids after atomic degradation migration",
+						zap.Int64("account_id", accountID),
+						zap.Error(updateErr),
+					)
+				}
+			}
+		}
+
+		s.resetPassiveStreak(accountID)
+		s.emitMigrationMetric(GPTDegradationDirectionToDegraded, trigger)
+
+		res := newBaseCheckResult(accountID, trigger, targetGroupID, run, outcome, run.answerMatched, extraDurationMs)
+		res.State = GPTDegradationStateDegraded
+		res.ConsecutiveFailures = newFailures
+		res.Migrated = true
+		res.OriginGroupIDs = finalOrigin
+		res.TargetGroupID = targetGroupID
+		res.Reason = evalReason
+		res.Evidence = evidence
+		applyDubiasResultToCheckResult(res, cfg.DubiasMode, dubiasRes)
+		return res, nil
+	}
+
+	applyFailure := func(
+		run *singleReasoningProbeRun,
+		outcome GPTDegradationProbeOutcome,
+		newFailures int,
+		evalReason string,
+		evidence string,
+		dubiasRes *GPTDegradationDubiasResult,
+		extraDurationMs int64,
+	) (*GPTDegradationCheckResult, error) {
+		if newFailures < cfg.DegradeThreshold {
+			return persistSuspect(run, outcome, newFailures, evalReason, evidence, dubiasRes, extraDurationMs)
+		}
+		return persistDegraded(run, outcome, newFailures, evalReason, evidence, dubiasRes, extraDurationMs)
+	}
+
+	// Primary probe passed.
+	if primaryRun.outcome == GPTDegradationProbeOutcomePass {
+		if dubiasActive && cfg.DubiasMode == GPTDegradationDubiasModeOr {
+			dubiasRes := runDubias(primaryRun.modelUsed)
+			dubiasDurationMs := dubiasResultDurationMs(dubiasRes)
+			if dubiasRes != nil && dubiasRes.Verdict == GPTDegradationDubiasVerdictMismatch {
+				s.emitCheckMetric(string(GPTDegradationProbeOutcomeFailFingerprint))
+				evidence := buildReasoningEvidence(primaryRun, cfg, formatDubiasEvidence(dubiasRes))
+				return applyFailure(
+					primaryRun,
+					GPTDegradationProbeOutcomeFailFingerprint,
+					prevFailures+1,
+					dubiasRes.Reason,
+					evidence,
+					dubiasRes,
+					dubiasDurationMs,
+				)
+			}
+			s.emitCheckMetric(string(GPTDegradationProbeOutcomePass))
+			return persistNormal(primaryRun, true, dubiasRes, dubiasDurationMs)
+		}
+
+		s.emitCheckMetric(string(GPTDegradationProbeOutcomePass))
+		return persistNormal(primaryRun, true, nil, 0)
+	}
+
+	// Primary probe failed (fail_answer or fail_reasoning_truncated).
+	if !dubiasActive || cfg.DubiasMode == GPTDegradationDubiasModeOr {
+		s.emitCheckMetric(string(primaryRun.outcome))
+		evidence := buildReasoningEvidence(primaryRun, cfg, "")
+		return applyFailure(primaryRun, primaryRun.outcome, prevFailures+1, primaryRun.evalReason, evidence, nil, 0)
+	}
+
+	dubiasRes := runDubias(primaryRun.modelUsed)
+	dubiasDurationMs := dubiasResultDurationMs(dubiasRes)
+
+	if cfg.DubiasMode == GPTDegradationDubiasModeAnd {
+		switch dubiasRes.Verdict {
+		case GPTDegradationDubiasVerdictMismatch:
+			s.emitCheckMetric(string(primaryRun.outcome))
+			reason := combineDegradationReasons(primaryRun.evalReason, dubiasRes.Reason)
+			evidence := buildReasoningEvidence(primaryRun, cfg, formatDubiasEvidence(dubiasRes))
+			return applyFailure(primaryRun, primaryRun.outcome, prevFailures+1, reason, evidence, dubiasRes, dubiasDurationMs)
+
+		case GPTDegradationDubiasVerdictMatch:
+			// Matching fingerprint vetoes the primary failure under AND mode.
+			s.emitCheckMetric(string(GPTDegradationProbeOutcomePass))
+			return persistNormal(primaryRun, primaryRun.answerMatched, dubiasRes, dubiasDurationMs)
+
+		case GPTDegradationDubiasVerdictSkippedUnenrolled:
+			s.emitCheckMetric(string(primaryRun.outcome))
+			evidence := buildReasoningEvidence(primaryRun, cfg, formatDubiasEvidence(dubiasRes))
+			return applyFailure(primaryRun, primaryRun.outcome, prevFailures+1, primaryRun.evalReason, evidence, dubiasRes, dubiasDurationMs)
+
+		default: // inconclusive or error -> do not increment consecutive_failures or migrate
+			s.emitCheckMetric(string(GPTDegradationProbeOutcomeError))
+			probeAt := s.now()
+			rec := nextRecordBase(existing)
+			if rec.State == "" {
+				rec.State = GPTDegradationStateNormal
+			}
+			rec.LastProbeAt = &probeAt
+			rec.LastProbeOutcome = string(GPTDegradationProbeOutcomeError)
+			rec.LastModel = primaryRun.modelUsed
+			rec.LastReasoningTokens = primaryRun.resp.ReasoningTokens
+			rec.LastAnswerMatched = primaryRun.answerMatched
+			rec.Reason = dubiasRes.Reason
+			applyDubiasResultToRecord(rec, dubiasRes)
+
+			if updateErr := s.migrationRepo.UpdateAccountDegradationExtra(ctx, accountID, rec); updateErr != nil {
+				logger.L().Warn(
+					"failed to persist inconclusive dubias result",
+					zap.Int64("account_id", accountID),
+					zap.Error(updateErr),
+				)
+			}
+
+			res := newBaseCheckResult(accountID, trigger, targetGroupID, primaryRun, GPTDegradationProbeOutcomeError, primaryRun.answerMatched, dubiasDurationMs)
+			res.State = rec.State
+			res.ConsecutiveFailures = rec.ConsecutiveFailures
+			res.Reason = dubiasRes.Reason
+			applyDubiasResultToCheckResult(res, cfg.DubiasMode, dubiasRes)
+			return res, nil
+		}
+	}
+
+	// Default mode: "cascade"
+	switch dubiasRes.Verdict {
+	case GPTDegradationDubiasVerdictMismatch:
+		// Dual confirmation: reasoning probe failed AND dubias confirmed model replacement.
+		s.emitCheckMetric(string(GPTDegradationProbeOutcomeFailFingerprint))
+		effectiveFailures := max(prevFailures+1, cfg.DegradeThreshold)
+		reason := combineDegradationReasons(primaryRun.evalReason, dubiasRes.Reason)
+		evidence := buildReasoningEvidence(primaryRun, cfg, formatDubiasEvidence(dubiasRes))
+		return persistDegraded(primaryRun, GPTDegradationProbeOutcomeFailFingerprint, effectiveFailures, reason, evidence, dubiasRes, dubiasDurationMs)
+
+	case GPTDegradationDubiasVerdictMatch:
+		// Model identity matches; recheck once immediately to separate random
+		// transient mistake from genuine same-model reasoning truncation.
+		recheckRun, recheckErr := s.runSingleReasoningProbe(ctx, acc, proxyID, cfg, probeTimeout)
+		if recheckErr != nil {
+			s.emitCheckMetric(string(primaryRun.outcome))
+			reason := fmt.Sprintf("%s (dubias matched; recheck error: %v)", primaryRun.evalReason, recheckErr)
+			evidence := buildReasoningEvidence(primaryRun, cfg, "dubias=match recheck=error "+formatDubiasEvidence(dubiasRes))
+			return persistSuspect(primaryRun, primaryRun.outcome, prevFailures+1, reason, evidence, dubiasRes, dubiasDurationMs)
+		}
+
+		extraMs := dubiasDurationMs + recheckRun.elapsed.Milliseconds()
+		if recheckRun.outcome == GPTDegradationProbeOutcomePass {
+			s.emitCheckMetric(string(GPTDegradationProbeOutcomePass))
+			return persistNormal(recheckRun, true, dubiasRes, extraMs)
+		}
+
+		s.emitCheckMetric(string(recheckRun.outcome))
+		evidence := buildReasoningEvidence(recheckRun, cfg, "dubias=match recheck=fail "+formatDubiasEvidence(dubiasRes))
+		return applyFailure(recheckRun, recheckRun.outcome, prevFailures+2, recheckRun.evalReason, evidence, dubiasRes, extraMs)
+
+	default:
+		// skipped_unenrolled, inconclusive, or error -> fall back cleanly to PR-7 primary counting.
+		s.emitCheckMetric(string(primaryRun.outcome))
+		evidence := buildReasoningEvidence(primaryRun, cfg, formatDubiasEvidence(dubiasRes))
+		return applyFailure(primaryRun, primaryRun.outcome, prevFailures+1, primaryRun.evalReason, evidence, dubiasRes, dubiasDurationMs)
+	}
+}
+
+type singleReasoningProbeRun struct {
+	challenge     GPTDegradationChallenge
+	resp          *GPTDegradationProbeResponse
+	elapsed       time.Duration
+	outcome       GPTDegradationProbeOutcome
+	answerMatched bool
+	evalReason    string
+	modelUsed     string
+}
+
+func (s *GPTDegradationService) executeRateLimitedProbe(
+	ctx context.Context,
+	acc *Account,
+	proxyID int64,
+	req GPTDegradationProbeRequest,
+) (*GPTDegradationProbeResponse, error) {
+	callCtx := ctx
+	var cancel context.CancelFunc
+	if req.Timeout > 0 {
+		callCtx, cancel = context.WithTimeout(ctx, req.Timeout)
+		defer cancel()
+	}
+	if err := s.proxyLimiter.Wait(callCtx, proxyID); err != nil {
+		return nil, err
+	}
+	return s.probeExecutor.ExecuteReasoningProbe(callCtx, acc, req)
+}
+
+func (s *GPTDegradationService) runSingleReasoningProbe(
+	ctx context.Context,
+	acc *Account,
+	proxyID int64,
+	cfg *GPTDegradationConfig,
+	probeTimeout time.Duration,
+) (*singleReasoningProbeRun, error) {
 	var challengeSeq int64
 	if s.seedFunc != nil {
-		challengeSeq = s.seedFunc(accountID)
+		challengeSeq = s.seedFunc(acc.ID)
 	} else if strings.EqualFold(strings.TrimSpace(cfg.ChallengeMode), GPTDegradationChallengeModeRandomized) {
-		challengeSeq = s.nextSeed(accountID)
+		challengeSeq = s.nextSeed(acc.ID)
 	} else {
 		challengeSeq = s.bankSeq.Add(1) - 1
 	}
 	challenge := SelectGPTDegradationChallenge(cfg, challengeSeq)
+
 	start := s.now()
-	resp, probeErr := s.probeExecutor.ExecuteReasoningProbe(probeCtx, acc, GPTDegradationProbeRequest{
+	resp, probeErr := s.executeRateLimitedProbe(ctx, acc, proxyID, GPTDegradationProbeRequest{
 		Model:           cfg.ProbeModel,
 		ReasoningEffort: cfg.ProbeReasoningEffort,
 		Prompt:          challenge.Prompt,
@@ -574,149 +907,119 @@ func (s *GPTDegradationService) CheckAccount(
 	if resp != nil && resp.Duration > 0 {
 		elapsed = resp.Duration
 	}
-
 	if probeErr != nil {
-		return s.handleTransientProbeError(ctx, acc, existing, cfg, trigger, probeErr), nil
+		return nil, probeErr
 	}
 
 	outcome, answerMatched, evalReason := EvaluateGPTDegradationProbe(challenge, resp, cfg.MinReasoningTokens)
 	if outcome == GPTDegradationProbeOutcomeError {
-		return s.handleTransientProbeError(ctx, acc, existing, cfg, trigger, errors.New(evalReason)), nil
+		return nil, errors.New(evalReason)
 	}
-
-	s.emitCheckMetric(string(outcome))
 
 	modelUsed := cfg.ProbeModel
-	if resp != nil && strings.TrimSpace(resp.Model) != "" {
+	if strings.TrimSpace(resp.Model) != "" {
 		modelUsed = strings.TrimSpace(resp.Model)
 	}
-	probeAt := s.now()
 
-	res := &GPTDegradationCheckResult{
+	return &singleReasoningProbeRun{
+		challenge:     challenge,
+		resp:          resp,
+		elapsed:       elapsed,
+		outcome:       outcome,
+		answerMatched: answerMatched,
+		evalReason:    evalReason,
+		modelUsed:     modelUsed,
+	}, nil
+}
+
+func newBaseCheckResult(
+	accountID int64,
+	trigger string,
+	targetGroupID int64,
+	run *singleReasoningProbeRun,
+	outcome GPTDegradationProbeOutcome,
+	answerMatched bool,
+	extraDurationMs int64,
+) *GPTDegradationCheckResult {
+	return &GPTDegradationCheckResult{
 		AccountID:       accountID,
 		Trigger:         trigger,
 		Outcome:         outcome,
 		AnswerMatched:   answerMatched,
-		ReasoningTokens: resp.ReasoningTokens,
-		ExpectedAnswer:  challenge.ExpectedAnswer,
-		ChallengeFamily: challenge.Family,
+		ReasoningTokens: run.resp.ReasoningTokens,
+		ExpectedAnswer:  run.challenge.ExpectedAnswer,
+		ChallengeFamily: run.challenge.Family,
 		TargetGroupID:   targetGroupID,
-		Model:           modelUsed,
-		DurationMs:      elapsed.Milliseconds(),
+		Model:           run.modelUsed,
+		DurationMs:      run.elapsed.Milliseconds() + extraDurationMs,
 	}
+}
 
-	if outcome == GPTDegradationProbeOutcomePass {
-		rec := nextRecordBase(existing)
-		rec.State = GPTDegradationStateNormal
-		rec.ConsecutiveFailures = 0
-		rec.Reason = ""
-		rec.Evidence = ""
-		rec.LastProbeAt = &probeAt
-		rec.LastProbeOutcome = string(outcome)
-		rec.LastReasoningTokens = resp.ReasoningTokens
-		rec.LastAnswerMatched = true
-		rec.LastModel = modelUsed
-
-		if err := s.migrationRepo.UpdateAccountDegradationExtra(ctx, accountID, rec); err != nil {
-			return nil, fmt.Errorf("persist passed gpt degradation probe for account %d: %w", accountID, err)
-		}
-		s.resetPassiveStreak(accountID)
-
-		res.State = GPTDegradationStateNormal
-		res.ConsecutiveFailures = 0
-		return res, nil
+func applyDubiasResultToRecord(rec *GPTDegradationRecord, dubiasRes *GPTDegradationDubiasResult) {
+	if rec == nil || dubiasRes == nil {
+		return
 	}
+	rec.LastDubiasVerdict = string(dubiasRes.Verdict)
+	rec.LastDubiasPredictedModel = dubiasRes.PredictedModel
+	rec.LastDubiasProbability = dubiasRes.Probability
+}
 
-	// Failure: fail_answer or fail_reasoning_truncated.
-	newFailures := prevFailures + 1
-	evidence := fmt.Sprintf(
+func applyDubiasResultToCheckResult(res *GPTDegradationCheckResult, mode string, dubiasRes *GPTDegradationDubiasResult) {
+	if res == nil || dubiasRes == nil {
+		return
+	}
+	res.DubiasMode = mode
+	res.DubiasResult = dubiasRes
+}
+
+func dubiasResultDurationMs(dubiasRes *GPTDegradationDubiasResult) int64 {
+	if dubiasRes == nil || dubiasRes.DurationMs <= 0 {
+		return 0
+	}
+	return dubiasRes.DurationMs
+}
+
+func formatDubiasEvidence(dubiasRes *GPTDegradationDubiasResult) string {
+	if dubiasRes == nil {
+		return ""
+	}
+	return fmt.Sprintf(
+		"dubias_verdict=%s dubias_pred=%s dubias_prob=%.3f",
+		dubiasRes.Verdict,
+		dubiasRes.PredictedModel,
+		dubiasRes.Probability,
+	)
+}
+
+func buildReasoningEvidence(run *singleReasoningProbeRun, cfg *GPTDegradationConfig, suffix string) string {
+	base := fmt.Sprintf(
 		"family=%s id=%s expected=%s reasoning_tokens=%d min_reasoning_tokens=%d answer_matched=%t model=%s effort=%s",
-		challenge.Family,
-		challenge.ID,
-		challenge.ExpectedAnswer,
-		resp.ReasoningTokens,
+		run.challenge.Family,
+		run.challenge.ID,
+		run.challenge.ExpectedAnswer,
+		run.resp.ReasoningTokens,
 		cfg.MinReasoningTokens,
-		answerMatched,
-		modelUsed,
+		run.answerMatched,
+		run.modelUsed,
 		cfg.ProbeReasoningEffort,
 	)
-
-	if newFailures < cfg.DegradeThreshold {
-		rec := nextRecordBase(existing)
-		rec.State = GPTDegradationStateSuspect
-		rec.ConsecutiveFailures = newFailures
-		rec.Reason = evalReason
-		rec.Evidence = evidence
-		rec.LastProbeAt = &probeAt
-		rec.LastProbeOutcome = string(outcome)
-		rec.LastReasoningTokens = resp.ReasoningTokens
-		rec.LastAnswerMatched = answerMatched
-		rec.LastModel = modelUsed
-
-		if err := s.migrationRepo.UpdateAccountDegradationExtra(ctx, accountID, rec); err != nil {
-			return nil, fmt.Errorf("persist suspect gpt degradation state for account %d: %w", accountID, err)
-		}
-
-		res.State = GPTDegradationStateSuspect
-		res.ConsecutiveFailures = newFailures
-		res.Reason = evalReason
-		res.Evidence = evidence
-		return res, nil
+	if strings.TrimSpace(suffix) == "" {
+		return base
 	}
+	return base + " " + strings.TrimSpace(suffix)
+}
 
-	// Confirmed degradation (newFailures >= cfg.DegradeThreshold): atomic one-way migration.
-	originSnapshot := accountGroupIDs(acc)
-	rec := nextRecordBase(existing)
-	rec.State = GPTDegradationStateDegraded
-	rec.OriginGroupIDs = originSnapshot
-	rec.TargetDegradedGroupID = targetGroupID
-	rec.DegradedAt = &probeAt
-	rec.ConsecutiveFailures = newFailures
-	rec.Reason = evalReason
-	rec.Evidence = evidence
-	rec.LastProbeAt = &probeAt
-	rec.LastProbeOutcome = string(outcome)
-	rec.LastReasoningTokens = resp.ReasoningTokens
-	rec.LastAnswerMatched = answerMatched
-	rec.LastModel = modelUsed
-
-	txOriginGroupIDs, err := s.migrationRepo.MigrateAccountGroupsAtomic(
-		ctx,
-		accountID,
-		removeGroupIDs,
-		[]int64{targetGroupID},
-		rec.ToExtraPatch(),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("atomic migration to degraded group %d for account %d: %w", targetGroupID, accountID, err)
+func combineDegradationReasons(primaryReason, secondaryReason string) string {
+	p := strings.TrimSpace(primaryReason)
+	sec := strings.TrimSpace(secondaryReason)
+	switch {
+	case p != "" && sec != "":
+		return p + "; " + sec
+	case p != "":
+		return p
+	default:
+		return sec
 	}
-
-	finalOrigin := originSnapshot
-	if len(txOriginGroupIDs) > 0 {
-		finalOrigin = dedupePositiveInt64s(txOriginGroupIDs)
-		if !slices.Equal(finalOrigin, originSnapshot) {
-			rec.OriginGroupIDs = finalOrigin
-			if updateErr := s.migrationRepo.UpdateAccountDegradationExtra(ctx, accountID, rec); updateErr != nil {
-				logger.L().Warn(
-					"failed to reconcile origin_group_ids after atomic degradation migration",
-					zap.Int64("account_id", accountID),
-					zap.Error(updateErr),
-				)
-			}
-		}
-	}
-
-	s.resetPassiveStreak(accountID)
-	s.emitMigrationMetric(GPTDegradationDirectionToDegraded, trigger)
-
-	res.State = GPTDegradationStateDegraded
-	res.ConsecutiveFailures = newFailures
-	res.Migrated = true
-	res.OriginGroupIDs = finalOrigin
-	res.TargetGroupID = targetGroupID
-	res.Reason = evalReason
-	res.Evidence = evidence
-	return res, nil
 }
 
 func (s *GPTDegradationService) handleTransientProbeError(

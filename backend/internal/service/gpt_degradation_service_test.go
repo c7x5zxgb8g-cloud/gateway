@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -259,9 +260,14 @@ func TestGPTDegradationConfig_DefaultsNormalizeValidate(t *testing.T) {
 	require.Equal(t, 3, def.PassiveTriggerStreak)
 	require.Equal(t, 30, def.PerAccountProbeCooldownMinutes)
 	require.True(t, def.RequireTargetUltrafast)
+	require.True(t, def.DubiasEnabled)
+	require.Equal(t, GPTDegradationDubiasModeCascade, def.DubiasMode)
+	require.Equal(t, 3, def.DubiasSampleCount)
+	require.InDelta(t, 0.60, def.DubiasMinProbability, 1e-6)
+	require.Equal(t, "low", def.DubiasReasoningEffort)
 	require.NoError(t, def.Validate())
 
-	// Partial JSON preserves defaults including default candy-pairing bank.
+	// Partial JSON preserves defaults including default candy-pairing bank and dubias cascade defaults.
 	parsed, err := ParseGPTDegradationConfig(`{"enabled":true,"group_mappings":{"10":99},"probe_model":"gpt-5.4-codex"}`)
 	require.NoError(t, err)
 	require.True(t, parsed.Enabled)
@@ -269,6 +275,9 @@ func TestGPTDegradationConfig_DefaultsNormalizeValidate(t *testing.T) {
 	require.Equal(t, "gpt-5.4-codex", parsed.ProbeModel)
 	require.Equal(t, "medium", parsed.ProbeReasoningEffort)
 	require.Equal(t, 0, parsed.MinReasoningTokens)
+	require.True(t, parsed.DubiasEnabled)
+	require.Equal(t, GPTDegradationDubiasModeCascade, parsed.DubiasMode)
+	require.Equal(t, 3, parsed.DubiasSampleCount)
 	require.Len(t, parsed.Challenges, 1)
 	require.Equal(t, "21", parsed.Challenges[0].ExpectedAnswer)
 	require.NoError(t, parsed.Validate())
@@ -279,6 +288,23 @@ func TestGPTDegradationConfig_DefaultsNormalizeValidate(t *testing.T) {
 		c.ProbeReasoningEffort = effort
 		require.NoError(t, c.Validate(), "effort=%s", effort)
 	}
+
+	// Dubias validation checks.
+	badDubiasMode := DefaultGPTDegradationConfig()
+	badDubiasMode.DubiasMode = "invalid_mode"
+	require.Error(t, badDubiasMode.Validate())
+
+	badDubiasCount := DefaultGPTDegradationConfig()
+	badDubiasCount.DubiasSampleCount = 5
+	require.Error(t, badDubiasCount.Validate())
+
+	badDubiasProb := DefaultGPTDegradationConfig()
+	badDubiasProb.DubiasMinProbability = 1.5
+	require.Error(t, badDubiasProb.Validate())
+
+	badDubiasEffort := DefaultGPTDegradationConfig()
+	badDubiasEffort.DubiasReasoningEffort = "invalid_effort"
+	require.Error(t, badDubiasEffort.Validate())
 
 	// Enabled without target group fails validation.
 	noTarget := DefaultGPTDegradationConfig()
@@ -306,15 +332,20 @@ func TestGPTDegradationConfig_DefaultsNormalizeValidate(t *testing.T) {
 
 	// Normalize clamps out-of-range values into safe bounds.
 	wild := &GPTDegradationConfig{
-		ProbeModel:           "  ",
-		ProbeReasoningEffort: "INVALID",
-		ChallengeMode:        "UNKNOWN",
-		ProbeIntervalMinutes: 5,
-		ProbeConcurrency:     999,
-		ProbeTimeoutSeconds:  500,
-		MinReasoningTokens:   -10,
-		DegradeThreshold:     50,
-		PassiveTriggerStreak: 0,
+		ProbeModel:            "  ",
+		ProbeReasoningEffort:  "INVALID",
+		ChallengeMode:         "UNKNOWN",
+		ProbeIntervalMinutes:  5,
+		ProbeConcurrency:      999,
+		ProbeTimeoutSeconds:   500,
+		MinReasoningTokens:    -10,
+		DegradeThreshold:      50,
+		PassiveTriggerStreak:  0,
+		DubiasMode:            "UNKNOWN",
+		DubiasSampleCount:     9,
+		DubiasMinProbability:  2.0,
+		DubiasReasoningEffort: "INVALID",
+		DubiasExpectedModels:  []string{"  gpt-5.4 ", ""},
 	}
 	wild.Normalize()
 	require.Equal(t, "gpt-6.1-sol", wild.ProbeModel)
@@ -327,6 +358,11 @@ func TestGPTDegradationConfig_DefaultsNormalizeValidate(t *testing.T) {
 	require.Equal(t, 0, wild.MinReasoningTokens)
 	require.Equal(t, 10, wild.DegradeThreshold)
 	require.Equal(t, 3, wild.PassiveTriggerStreak)
+	require.Equal(t, GPTDegradationDubiasModeCascade, wild.DubiasMode)
+	require.Equal(t, 3, wild.DubiasSampleCount)
+	require.InDelta(t, 0.60, wild.DubiasMinProbability, 1e-6)
+	require.Equal(t, "low", wild.DubiasReasoningEffort)
+	require.Equal(t, []string{"gpt-5.4"}, wild.DubiasExpectedModels)
 	require.NoError(t, wild.Validate())
 }
 
@@ -1159,4 +1195,323 @@ func TestGPTDegradationService_StartStopBackgroundLoop(t *testing.T) {
 
 	svc.Stop()
 	svc.Stop() // idempotent
+}
+
+type stubDubiasVerifier struct {
+	mu      sync.Mutex
+	calls   int
+	handler func(ctx context.Context, observedModel string, executeProbe func(context.Context, GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error)) *GPTDegradationDubiasResult
+}
+
+func (s *stubDubiasVerifier) VerifyModelFingerprint(
+	ctx context.Context,
+	_ *Account,
+	_ *GPTDegradationConfig,
+	observedModel string,
+	executeProbe func(context.Context, GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error),
+) *GPTDegradationDubiasResult {
+	s.mu.Lock()
+	s.calls++
+	h := s.handler
+	s.mu.Unlock()
+	if h != nil {
+		return h(ctx, observedModel, executeProbe)
+	}
+	return &GPTDegradationDubiasResult{Verdict: GPTDegradationDubiasVerdictMatch}
+}
+
+func (s *stubDubiasVerifier) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+func TestGPTDegradationService_DubiasCascadeDualVerification(t *testing.T) {
+	setup := func(t *testing.T) (*fakeGPTDegradationStore, *GPTDegradationConfig) {
+		t.Helper()
+		store := newFakeGPTDegradationStore()
+		store.putGroup(&Group{ID: 10, Platform: PlatformOpenAI, Status: StatusActive})
+		store.putGroup(&Group{ID: 99, Platform: PlatformOpenAI, Status: StatusActive, ForceOpenAIUltrafast: true})
+		cfg := DefaultGPTDegradationConfig()
+		cfg.Enabled = true
+		cfg.GroupMappings = map[int64]int64{10: 99}
+		cfg.ProbeModel = "gpt-5.4"
+		cfg.DegradeThreshold = 2
+		cfg.DubiasEnabled = true
+		cfg.DubiasMode = GPTDegradationDubiasModeCascade
+		return store, cfg
+	}
+
+	t.Run("primary pass skips dubias completely (0 dubias calls)", func(t *testing.T) {
+		store, cfg := setup(t)
+		store.putAccount(makeOpenAIOAuthAccount(201, []int64{10}, "plus"))
+		exec := &fakeGPTProbeExecutor{
+			handler: func(_ context.Context, _ *Account, req GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
+				return &GPTDegradationProbeResponse{OutputText: "FINAL_ANSWER: 21", ReasoningTokens: 900, Model: req.Model}, nil
+			},
+		}
+		dubias := &stubDubiasVerifier{}
+		svc := NewGPTDegradationService(store, store, store, exec, func(context.Context) *GPTDegradationConfig { return cfg },
+			WithGPTDegradationProxyRateLimit(1000, 100), WithGPTDegradationDubiasVerifier(dubias))
+
+		res, err := svc.CheckAccount(context.Background(), 201, GPTDegradationTriggerAutoProbe)
+		require.NoError(t, err)
+		require.Equal(t, GPTDegradationProbeOutcomePass, res.Outcome)
+		require.Equal(t, GPTDegradationStateNormal, res.State)
+		require.False(t, res.Migrated)
+		require.Nil(t, res.DubiasResult)
+		require.Equal(t, 1, exec.callsFor(201))
+		require.Equal(t, 0, dubias.callCount())
+	})
+
+	t.Run("primary fail + dubias mismatch triggers immediate one-way migration", func(t *testing.T) {
+		store, cfg := setup(t)
+		store.putAccount(makeOpenAIOAuthAccount(202, []int64{10}, "plus"))
+		exec := &fakeGPTProbeExecutor{
+			handler: func(_ context.Context, _ *Account, req GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
+				return &GPTDegradationProbeResponse{OutputText: "FINAL_ANSWER: 15", ReasoningTokens: 400, Model: req.Model}, nil
+			},
+		}
+		dubias := &stubDubiasVerifier{
+			handler: func(_ context.Context, observedModel string, _ func(context.Context, GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error)) *GPTDegradationDubiasResult {
+				require.Equal(t, "gpt-5.4", observedModel)
+				return &GPTDegradationDubiasResult{
+					Verdict:        GPTDegradationDubiasVerdictMismatch,
+					Decision:       "scored",
+					PredictedModel: "gpt-4o",
+					Probability:    0.94,
+					Reason:         "dubias fingerprint mismatch: predicted gpt-4o",
+				}
+			},
+		}
+		svc := NewGPTDegradationService(store, store, store, exec, func(context.Context) *GPTDegradationConfig { return cfg },
+			WithGPTDegradationProxyRateLimit(1000, 100), WithGPTDegradationDubiasVerifier(dubias))
+
+		res, err := svc.CheckAccount(context.Background(), 202, GPTDegradationTriggerAutoProbe)
+		require.NoError(t, err)
+		require.Equal(t, GPTDegradationProbeOutcomeFailFingerprint, res.Outcome)
+		require.Equal(t, GPTDegradationStateDegraded, res.State)
+		require.True(t, res.Migrated)
+		require.Equal(t, int64(99), res.TargetGroupID)
+		require.NotNil(t, res.DubiasResult)
+		require.Equal(t, GPTDegradationDubiasVerdictMismatch, res.DubiasResult.Verdict)
+		require.Equal(t, 1, exec.callsFor(202))
+		require.Equal(t, 1, dubias.callCount())
+
+		snap := store.getAccountSnapshot(202)
+		require.Equal(t, []int64{99}, snap.GroupIDs)
+		rec := ParseGPTDegradationRecord(snap.Extra)
+		require.True(t, rec.IsDegraded())
+		require.Equal(t, "mismatch", rec.LastDubiasVerdict)
+		require.Equal(t, "gpt-4o", rec.LastDubiasPredictedModel)
+		require.InDelta(t, 0.94, rec.LastDubiasProbability, 1e-6)
+	})
+
+	t.Run("primary fail + dubias match + recheck pass rescues fluke to normal", func(t *testing.T) {
+		store, cfg := setup(t)
+		acc := makeOpenAIOAuthAccount(203, []int64{10}, "plus")
+		acc.Extra = (&GPTDegradationRecord{State: GPTDegradationStateSuspect, ConsecutiveFailures: 1}).ToExtraPatch()
+		store.putAccount(acc)
+
+		var calls atomic.Int32
+		exec := &fakeGPTProbeExecutor{
+			handler: func(_ context.Context, _ *Account, req GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
+				if calls.Add(1) == 1 {
+					return &GPTDegradationProbeResponse{OutputText: "FINAL_ANSWER: 14", ReasoningTokens: 500, Model: req.Model}, nil
+				}
+				return &GPTDegradationProbeResponse{OutputText: "FINAL_ANSWER: 21", ReasoningTokens: 920, Model: req.Model}, nil
+			},
+		}
+		dubias := &stubDubiasVerifier{
+			handler: func(_ context.Context, _ string, _ func(context.Context, GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error)) *GPTDegradationDubiasResult {
+				return &GPTDegradationDubiasResult{
+					Verdict:        GPTDegradationDubiasVerdictMatch,
+					Decision:       "scored",
+					PredictedModel: "gpt-5.4",
+					Probability:    0.96,
+				}
+			},
+		}
+		svc := NewGPTDegradationService(store, store, store, exec, func(context.Context) *GPTDegradationConfig { return cfg },
+			WithGPTDegradationProxyRateLimit(1000, 100), WithGPTDegradationDubiasVerifier(dubias))
+
+		res, err := svc.CheckAccount(context.Background(), 203, GPTDegradationTriggerManual)
+		require.NoError(t, err)
+		require.Equal(t, GPTDegradationProbeOutcomePass, res.Outcome)
+		require.Equal(t, GPTDegradationStateNormal, res.State)
+		require.Equal(t, 0, res.ConsecutiveFailures)
+		require.False(t, res.Migrated)
+		require.NotNil(t, res.DubiasResult)
+		require.Equal(t, 2, exec.callsFor(203))
+		require.Equal(t, 1, dubias.callCount())
+		require.Equal(t, []int64{10}, store.getAccountSnapshot(203).GroupIDs)
+	})
+
+	t.Run("primary fail + dubias match + recheck fail confirms same-model truncation and migrates", func(t *testing.T) {
+		store, cfg := setup(t)
+		store.putAccount(makeOpenAIOAuthAccount(204, []int64{10}, "team"))
+		exec := &fakeGPTProbeExecutor{
+			handler: func(_ context.Context, _ *Account, req GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
+				return &GPTDegradationProbeResponse{OutputText: "FINAL_ANSWER: 19", ReasoningTokens: 450, Model: req.Model}, nil
+			},
+		}
+		dubias := &stubDubiasVerifier{
+			handler: func(_ context.Context, _ string, _ func(context.Context, GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error)) *GPTDegradationDubiasResult {
+				return &GPTDegradationDubiasResult{
+					Verdict:        GPTDegradationDubiasVerdictMatch,
+					Decision:       "scored",
+					PredictedModel: "gpt-5.4",
+					Probability:    0.91,
+				}
+			},
+		}
+		svc := NewGPTDegradationService(store, store, store, exec, func(context.Context) *GPTDegradationConfig { return cfg },
+			WithGPTDegradationProxyRateLimit(1000, 100), WithGPTDegradationDubiasVerifier(dubias))
+
+		res, err := svc.CheckAccount(context.Background(), 204, GPTDegradationTriggerAutoProbe)
+		require.NoError(t, err)
+		require.Equal(t, GPTDegradationProbeOutcomeFailAnswer, res.Outcome)
+		require.Equal(t, GPTDegradationStateDegraded, res.State)
+		require.True(t, res.Migrated)
+		require.Equal(t, 2, res.ConsecutiveFailures)
+		require.Contains(t, res.Evidence, "dubias=match recheck=fail")
+		require.Equal(t, 2, exec.callsFor(204))
+		require.Equal(t, []int64{99}, store.getAccountSnapshot(204).GroupIDs)
+	})
+
+	t.Run("primary fail + dubias skipped_unenrolled falls back to 2-strike PR-7 flow", func(t *testing.T) {
+		store, cfg := setup(t)
+		cfg.ProbeModel = "gpt-6.1-sol"
+		store.putAccount(makeOpenAIOAuthAccount(205, []int64{10}, "plus"))
+		exec := &fakeGPTProbeExecutor{
+			handler: func(_ context.Context, _ *Account, req GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
+				return &GPTDegradationProbeResponse{OutputText: "FINAL_ANSWER: 18", ReasoningTokens: 500, Model: req.Model}, nil
+			},
+		}
+		dubias := &stubDubiasVerifier{
+			handler: func(_ context.Context, _ string, _ func(context.Context, GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error)) *GPTDegradationDubiasResult {
+				return &GPTDegradationDubiasResult{
+					Verdict: GPTDegradationDubiasVerdictSkippedUnenrolled,
+					Reason:  "expected model(s) not enrolled in dubias reference bank",
+				}
+			},
+		}
+		svc := NewGPTDegradationService(store, store, store, exec, func(context.Context) *GPTDegradationConfig { return cfg },
+			WithGPTDegradationProxyRateLimit(1000, 100), WithGPTDegradationDubiasVerifier(dubias))
+
+		// 1st check -> suspect
+		res1, err := svc.CheckAccount(context.Background(), 205, GPTDegradationTriggerAutoProbe)
+		require.NoError(t, err)
+		require.Equal(t, GPTDegradationStateSuspect, res1.State)
+		require.Equal(t, 1, res1.ConsecutiveFailures)
+		require.False(t, res1.Migrated)
+
+		// 2nd check -> migrated
+		res2, err := svc.CheckAccount(context.Background(), 205, GPTDegradationTriggerAutoProbe)
+		require.NoError(t, err)
+		require.Equal(t, GPTDegradationStateDegraded, res2.State)
+		require.Equal(t, 2, res2.ConsecutiveFailures)
+		require.True(t, res2.Migrated)
+	})
+}
+
+func TestGPTDegradationService_DubiasAndAndOrModes(t *testing.T) {
+	t.Run("and mode vetoes primary failure when fingerprint matches and does not increment on inconclusive", func(t *testing.T) {
+		store := newFakeGPTDegradationStore()
+		store.putGroup(&Group{ID: 10, Platform: PlatformOpenAI, Status: StatusActive})
+		store.putGroup(&Group{ID: 99, Platform: PlatformOpenAI, Status: StatusActive, ForceOpenAIUltrafast: true})
+		store.putAccount(makeOpenAIOAuthAccount(210, []int64{10}, "plus"))
+
+		cfg := DefaultGPTDegradationConfig()
+		cfg.Enabled = true
+		cfg.GroupMappings = map[int64]int64{10: 99}
+		cfg.ProbeModel = "gpt-5.4"
+		cfg.DegradeThreshold = 1
+		cfg.DubiasEnabled = true
+		cfg.DubiasMode = GPTDegradationDubiasModeAnd
+
+		exec := &fakeGPTProbeExecutor{
+			handler: func(_ context.Context, _ *Account, req GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
+				return &GPTDegradationProbeResponse{OutputText: "FINAL_ANSWER: 10", ReasoningTokens: 400, Model: req.Model}, nil
+			},
+		}
+
+		verdict := GPTDegradationDubiasVerdictMatch
+		dubias := &stubDubiasVerifier{
+			handler: func(_ context.Context, _ string, _ func(context.Context, GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error)) *GPTDegradationDubiasResult {
+				return &GPTDegradationDubiasResult{
+					Verdict:        verdict,
+					Decision:       "scored",
+					PredictedModel: "gpt-5.4",
+					Probability:    0.92,
+					Reason:         "dubias status=" + string(verdict),
+				}
+			},
+		}
+		svc := NewGPTDegradationService(store, store, store, exec, func(context.Context) *GPTDegradationConfig { return cfg },
+			WithGPTDegradationProxyRateLimit(1000, 100), WithGPTDegradationDubiasVerifier(dubias))
+
+		// 1. Primary fail + match -> vetoed to normal
+		res1, err := svc.CheckAccount(context.Background(), 210, GPTDegradationTriggerAutoProbe)
+		require.NoError(t, err)
+		require.Equal(t, GPTDegradationProbeOutcomePass, res1.Outcome)
+		require.Equal(t, GPTDegradationStateNormal, res1.State)
+		require.False(t, res1.Migrated)
+
+		// 2. Primary fail + inconclusive -> no failure increment, no migration
+		verdict = GPTDegradationDubiasVerdictInconclusive
+		res2, err := svc.CheckAccount(context.Background(), 210, GPTDegradationTriggerAutoProbe)
+		require.NoError(t, err)
+		require.Equal(t, GPTDegradationProbeOutcomeError, res2.Outcome)
+		require.Equal(t, 0, res2.ConsecutiveFailures)
+		require.False(t, res2.Migrated)
+
+		// 3. Primary fail + mismatch -> confirmed and migrated
+		verdict = GPTDegradationDubiasVerdictMismatch
+		res3, err := svc.CheckAccount(context.Background(), 210, GPTDegradationTriggerAutoProbe)
+		require.NoError(t, err)
+		require.Equal(t, GPTDegradationStateDegraded, res3.State)
+		require.True(t, res3.Migrated)
+	})
+
+	t.Run("or mode catches stealth model replacement even when candy benchmark passes", func(t *testing.T) {
+		store := newFakeGPTDegradationStore()
+		store.putGroup(&Group{ID: 10, Platform: PlatformOpenAI, Status: StatusActive})
+		store.putGroup(&Group{ID: 99, Platform: PlatformOpenAI, Status: StatusActive, ForceOpenAIUltrafast: true})
+		store.putAccount(makeOpenAIOAuthAccount(211, []int64{10}, "pro"))
+
+		cfg := DefaultGPTDegradationConfig()
+		cfg.Enabled = true
+		cfg.GroupMappings = map[int64]int64{10: 99}
+		cfg.ProbeModel = "gpt-6-astra"
+		cfg.DegradeThreshold = 1
+		cfg.DubiasEnabled = true
+		cfg.DubiasMode = GPTDegradationDubiasModeOr
+
+		exec := &fakeGPTProbeExecutor{
+			handler: func(_ context.Context, _ *Account, req GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
+				return &GPTDegradationProbeResponse{OutputText: "21", ReasoningTokens: 950, Model: req.Model}, nil
+			},
+		}
+		dubias := &stubDubiasVerifier{
+			handler: func(_ context.Context, _ string, _ func(context.Context, GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error)) *GPTDegradationDubiasResult {
+				return &GPTDegradationDubiasResult{
+					Verdict:        GPTDegradationDubiasVerdictMismatch,
+					Decision:       "scored",
+					PredictedModel: "gpt-5.4",
+					Probability:    0.88,
+					Reason:         "dubias fingerprint mismatch: predicted gpt-5.4",
+				}
+			},
+		}
+		svc := NewGPTDegradationService(store, store, store, exec, func(context.Context) *GPTDegradationConfig { return cfg },
+			WithGPTDegradationProxyRateLimit(1000, 100), WithGPTDegradationDubiasVerifier(dubias))
+
+		res, err := svc.CheckAccount(context.Background(), 211, GPTDegradationTriggerAutoProbe)
+		require.NoError(t, err)
+		require.Equal(t, GPTDegradationProbeOutcomeFailFingerprint, res.Outcome)
+		require.True(t, res.AnswerMatched)
+		require.True(t, res.Migrated)
+		require.Equal(t, GPTDegradationStateDegraded, res.State)
+	})
 }

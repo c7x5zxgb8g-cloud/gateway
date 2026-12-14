@@ -39,7 +39,26 @@ const (
 	GPTDegradationProbeOutcomePass                   GPTDegradationProbeOutcome = "pass"
 	GPTDegradationProbeOutcomeFailAnswer             GPTDegradationProbeOutcome = "fail_answer"
 	GPTDegradationProbeOutcomeFailReasoningTruncated GPTDegradationProbeOutcome = "fail_reasoning_truncated"
+	GPTDegradationProbeOutcomeFailFingerprint      GPTDegradationProbeOutcome = "fail_fingerprint"
 	GPTDegradationProbeOutcomeError                  GPTDegradationProbeOutcome = "error"
+)
+
+// DubiasModelFingerprint combination modes and verdict classifications.
+const (
+	GPTDegradationDubiasModeCascade = "cascade"
+	GPTDegradationDubiasModeAnd     = "and"
+	GPTDegradationDubiasModeOr      = "or"
+)
+
+// GPTDegradationDubiasVerdict classifies a dubias model fingerprint round.
+type GPTDegradationDubiasVerdict string
+
+const (
+	GPTDegradationDubiasVerdictMatch             GPTDegradationDubiasVerdict = "match"
+	GPTDegradationDubiasVerdictMismatch          GPTDegradationDubiasVerdict = "mismatch"
+	GPTDegradationDubiasVerdictInconclusive      GPTDegradationDubiasVerdict = "inconclusive"
+	GPTDegradationDubiasVerdictSkippedUnenrolled GPTDegradationDubiasVerdict = "skipped_unenrolled"
+	GPTDegradationDubiasVerdictError             GPTDegradationDubiasVerdict = "error"
 )
 
 const (
@@ -94,6 +113,14 @@ const (
 	defaultGPTDegradationPassiveMinInput           = 2000
 	defaultGPTDegradationPassiveStreak             = 3
 	defaultGPTDegradationCooldownMinutes           = 30
+
+	defaultGPTDegradationDubiasEnabled         = true
+	defaultGPTDegradationDubiasMode            = GPTDegradationDubiasModeCascade
+	defaultGPTDegradationDubiasSampleCount     = 3
+	minGPTDegradationDubiasSampleCount         = 1
+	maxGPTDegradationDubiasSampleCount         = 3
+	defaultGPTDegradationDubiasMinProbability  = 0.60
+	defaultGPTDegradationDubiasReasoningEffort = "low"
 )
 
 // GPTDegradationChallengeItem defines a single configurable probe challenge in
@@ -145,6 +172,14 @@ type GPTDegradationConfig struct {
 	PassiveTriggerStreak           int                           `json:"passive_trigger_streak"`
 	PerAccountProbeCooldownMinutes int                           `json:"per_account_probe_cooldown_minutes"`
 	RequireTargetUltrafast         bool                          `json:"require_target_ultrafast"`
+	DubiasEnabled                  bool                          `json:"dubias_enabled"`
+	DubiasMode                     string                        `json:"dubias_mode"`
+	DubiasSampleCount              int                           `json:"dubias_sample_count"`
+	DubiasMinProbability           float64                       `json:"dubias_min_probability"`
+	DubiasReasoningEffort          string                        `json:"dubias_reasoning_effort"`
+	DubiasExpectedModels           []string                      `json:"dubias_expected_models,omitempty"`
+	DubiasDataSources              []string                      `json:"dubias_data_sources,omitempty"`
+	DubiasCachePath                string                        `json:"dubias_cache_path,omitempty"`
 }
 
 // DefaultGPTDegradationConfig returns safe production defaults. Detection starts
@@ -168,6 +203,11 @@ func DefaultGPTDegradationConfig() *GPTDegradationConfig {
 		PassiveTriggerStreak:           defaultGPTDegradationPassiveStreak,
 		PerAccountProbeCooldownMinutes: defaultGPTDegradationCooldownMinutes,
 		RequireTargetUltrafast:         true,
+		DubiasEnabled:                  defaultGPTDegradationDubiasEnabled,
+		DubiasMode:                     defaultGPTDegradationDubiasMode,
+		DubiasSampleCount:              defaultGPTDegradationDubiasSampleCount,
+		DubiasMinProbability:           defaultGPTDegradationDubiasMinProbability,
+		DubiasReasoningEffort:          defaultGPTDegradationDubiasReasoningEffort,
 	}
 }
 
@@ -184,6 +224,12 @@ func (c *GPTDegradationConfig) Clone() *GPTDegradationConfig {
 	if c.Challenges != nil {
 		cp.Challenges = make([]GPTDegradationChallengeItem, len(c.Challenges))
 		copy(cp.Challenges, c.Challenges)
+	}
+	if c.DubiasExpectedModels != nil {
+		cp.DubiasExpectedModels = append([]string(nil), c.DubiasExpectedModels...)
+	}
+	if c.DubiasDataSources != nil {
+		cp.DubiasDataSources = append([]string(nil), c.DubiasDataSources...)
 	}
 	return &cp
 }
@@ -277,6 +323,36 @@ func (c *GPTDegradationConfig) Normalize() *GPTDegradationConfig {
 	if c.PerAccountProbeCooldownMinutes < 0 {
 		c.PerAccountProbeCooldownMinutes = defaultGPTDegradationCooldownMinutes
 	}
+
+	c.DubiasMode = strings.ToLower(strings.TrimSpace(c.DubiasMode))
+	switch c.DubiasMode {
+	case GPTDegradationDubiasModeCascade, GPTDegradationDubiasModeAnd, GPTDegradationDubiasModeOr:
+	default:
+		c.DubiasMode = defaultGPTDegradationDubiasMode
+	}
+
+	if c.DubiasSampleCount <= 0 {
+		c.DubiasSampleCount = defaultGPTDegradationDubiasSampleCount
+	} else if c.DubiasSampleCount < minGPTDegradationDubiasSampleCount {
+		c.DubiasSampleCount = minGPTDegradationDubiasSampleCount
+	} else if c.DubiasSampleCount > maxGPTDegradationDubiasSampleCount {
+		c.DubiasSampleCount = maxGPTDegradationDubiasSampleCount
+	}
+
+	if c.DubiasMinProbability < 0 || c.DubiasMinProbability > 1 {
+		c.DubiasMinProbability = defaultGPTDegradationDubiasMinProbability
+	}
+
+	c.DubiasReasoningEffort = strings.ToLower(strings.TrimSpace(c.DubiasReasoningEffort))
+	switch c.DubiasReasoningEffort {
+	case "default", "none", "minimal", "low", "medium", "high", "xhigh":
+	default:
+		c.DubiasReasoningEffort = defaultGPTDegradationDubiasReasoningEffort
+	}
+
+	c.DubiasExpectedModels = trimNonEmptyStrings(c.DubiasExpectedModels)
+	c.DubiasDataSources = trimNonEmptyStrings(c.DubiasDataSources)
+	c.DubiasCachePath = strings.TrimSpace(c.DubiasCachePath)
 
 	return c
 }
@@ -375,6 +451,29 @@ func (c *GPTDegradationConfig) Validate() error {
 	if c.Enabled && len(c.GroupMappings) == 0 && c.DefaultDegradedGroupID <= 0 {
 		return errors.New("enabled gpt degradation detection requires at least one group mapping or default_degraded_group_id")
 	}
+
+	dubiasMode := strings.ToLower(strings.TrimSpace(c.DubiasMode))
+	if dubiasMode != "" {
+		switch dubiasMode {
+		case GPTDegradationDubiasModeCascade, GPTDegradationDubiasModeAnd, GPTDegradationDubiasModeOr:
+		default:
+			return fmt.Errorf("dubias_mode %q must be one of cascade, and, or", c.DubiasMode)
+		}
+	}
+	if c.DubiasSampleCount < minGPTDegradationDubiasSampleCount || c.DubiasSampleCount > maxGPTDegradationDubiasSampleCount {
+		return fmt.Errorf("dubias_sample_count must be between %d and %d", minGPTDegradationDubiasSampleCount, maxGPTDegradationDubiasSampleCount)
+	}
+	if c.DubiasMinProbability < 0 || c.DubiasMinProbability > 1 {
+		return errors.New("dubias_min_probability must be between 0 and 1")
+	}
+	dubiasEffort := strings.ToLower(strings.TrimSpace(c.DubiasReasoningEffort))
+	if dubiasEffort != "" {
+		switch dubiasEffort {
+		case "default", "none", "minimal", "low", "medium", "high", "xhigh":
+		default:
+			return fmt.Errorf("dubias_reasoning_effort %q must be one of default, none, minimal, low, medium, high, xhigh", c.DubiasReasoningEffort)
+		}
+	}
 	return nil
 }
 
@@ -395,7 +494,28 @@ func ParseGPTDegradationConfig(raw string) (*GPTDegradationConfig, error) {
 	cfg.ProbeModel = strings.TrimSpace(cfg.ProbeModel)
 	cfg.ProbeReasoningEffort = strings.ToLower(strings.TrimSpace(cfg.ProbeReasoningEffort))
 	cfg.ChallengeMode = strings.ToLower(strings.TrimSpace(cfg.ChallengeMode))
+	cfg.DubiasMode = strings.ToLower(strings.TrimSpace(cfg.DubiasMode))
+	cfg.DubiasReasoningEffort = strings.ToLower(strings.TrimSpace(cfg.DubiasReasoningEffort))
+	cfg.DubiasExpectedModels = trimNonEmptyStrings(cfg.DubiasExpectedModels)
+	cfg.DubiasDataSources = trimNonEmptyStrings(cfg.DubiasDataSources)
+	cfg.DubiasCachePath = strings.TrimSpace(cfg.DubiasCachePath)
 	return cfg, nil
+}
+
+func trimNonEmptyStrings(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // GPTDegradationRecord is persisted under accounts.extra["gpt_degradation"].
@@ -409,11 +529,14 @@ type GPTDegradationRecord struct {
 	ConsecutiveFailures   int                 `json:"consecutive_failures"`
 	LastProbeAt           *time.Time          `json:"last_probe_at,omitempty"`
 	LastProbeOutcome      string              `json:"last_probe_outcome,omitempty"`
-	LastReasoningTokens   int                 `json:"last_reasoning_tokens,omitempty"`
-	LastAnswerMatched     bool                `json:"last_answer_matched"`
-	LastModel             string              `json:"last_model,omitempty"`
-	RestoredAt            *time.Time          `json:"restored_at,omitempty"`
-	RestoredBy            string              `json:"restored_by,omitempty"`
+	LastReasoningTokens      int        `json:"last_reasoning_tokens,omitempty"`
+	LastAnswerMatched        bool       `json:"last_answer_matched"`
+	LastModel                string     `json:"last_model,omitempty"`
+	LastDubiasVerdict        string     `json:"last_dubias_verdict,omitempty"`
+	LastDubiasPredictedModel string     `json:"last_dubias_predicted_model,omitempty"`
+	LastDubiasProbability    float64    `json:"last_dubias_probability,omitempty"`
+	RestoredAt               *time.Time `json:"restored_at,omitempty"`
+	RestoredBy               string     `json:"restored_by,omitempty"`
 }
 
 // IsDegraded reports whether the record indicates a confirmed degraded account.
@@ -540,26 +663,44 @@ type GPTDegradationProbeResponse struct {
 	Duration        time.Duration
 }
 
+// GPTDegradationDubiasResult captures the outcome of a Dubias random-number
+// model fingerprint verification round executed over the account's own proxy.
+type GPTDegradationDubiasResult struct {
+	Verdict          GPTDegradationDubiasVerdict `json:"verdict"`
+	Decision         string                      `json:"decision,omitempty"`
+	PredictedModel   string                      `json:"predicted_model,omitempty"`
+	PredictedFamily  string                      `json:"predicted_family,omitempty"`
+	Probability      float64                     `json:"probability,omitempty"`
+	ExpectedModels   []string                    `json:"expected_models,omitempty"`
+	UsedSamples      int                         `json:"used_samples,omitempty"`
+	RequestedSamples int                         `json:"requested_samples,omitempty"`
+	BankBuiltAt      string                      `json:"bank_built_at,omitempty"`
+	Reason           string                      `json:"reason,omitempty"`
+	DurationMs       int64                       `json:"duration_ms,omitempty"`
+}
+
 // GPTDegradationCheckResult summarizes the outcome of checking a single account.
 type GPTDegradationCheckResult struct {
-	AccountID           int64                      `json:"account_id"`
-	Trigger             string                     `json:"trigger"`
-	Skipped             bool                       `json:"skipped"`
-	SkipReason          string                     `json:"skip_reason,omitempty"`
-	Outcome             GPTDegradationProbeOutcome `json:"outcome,omitempty"`
-	AnswerMatched       bool                       `json:"answer_matched"`
-	ReasoningTokens     int                        `json:"reasoning_tokens"`
-	ExpectedAnswer      string                     `json:"expected_answer,omitempty"`
-	ChallengeFamily     string                     `json:"challenge_family,omitempty"`
-	ConsecutiveFailures int                        `json:"consecutive_failures"`
-	State               GPTDegradationState        `json:"state"`
-	Migrated            bool                       `json:"migrated"`
-	OriginGroupIDs      []int64                    `json:"origin_group_ids,omitempty"`
-	TargetGroupID       int64                      `json:"target_group_id,omitempty"`
-	Reason              string                     `json:"reason,omitempty"`
-	Evidence            string                     `json:"evidence,omitempty"`
-	Model               string                     `json:"model,omitempty"`
-	DurationMs          int64                      `json:"duration_ms,omitempty"`
+	AccountID           int64                       `json:"account_id"`
+	Trigger             string                      `json:"trigger"`
+	Skipped             bool                        `json:"skipped"`
+	SkipReason          string                      `json:"skip_reason,omitempty"`
+	Outcome             GPTDegradationProbeOutcome  `json:"outcome,omitempty"`
+	AnswerMatched       bool                        `json:"answer_matched"`
+	ReasoningTokens     int                         `json:"reasoning_tokens"`
+	ExpectedAnswer      string                      `json:"expected_answer,omitempty"`
+	ChallengeFamily     string                      `json:"challenge_family,omitempty"`
+	ConsecutiveFailures int                         `json:"consecutive_failures"`
+	State               GPTDegradationState         `json:"state"`
+	Migrated            bool                        `json:"migrated"`
+	OriginGroupIDs      []int64                     `json:"origin_group_ids,omitempty"`
+	TargetGroupID       int64                       `json:"target_group_id,omitempty"`
+	Reason              string                      `json:"reason,omitempty"`
+	Evidence            string                      `json:"evidence,omitempty"`
+	Model               string                      `json:"model,omitempty"`
+	DurationMs          int64                       `json:"duration_ms,omitempty"`
+	DubiasMode          string                      `json:"dubias_mode,omitempty"`
+	DubiasResult        *GPTDegradationDubiasResult `json:"dubias_result,omitempty"`
 }
 
 // GPTDegradationSweepSummary aggregates the results of a background sweep pass.
@@ -595,6 +736,19 @@ type GPTDegradationAccountReader interface {
 // ChatGPT OAuth account.
 type GPTDegradationProbeExecutor interface {
 	ExecuteReasoningProbe(ctx context.Context, account *Account, req GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error)
+}
+
+// GPTDegradationDubiasVerifier runs an optional Dubias model fingerprint
+// verification round using caller-supplied probe execution (preserving
+// account proxy / TLS isolation with zero direct egress).
+type GPTDegradationDubiasVerifier interface {
+	VerifyModelFingerprint(
+		ctx context.Context,
+		account *Account,
+		cfg *GPTDegradationConfig,
+		observedModel string,
+		executeProbe func(ctx context.Context, req GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error),
+	) *GPTDegradationDubiasResult
 }
 
 // GPTDegradationGroupReader fetches lightweight group metadata. Already

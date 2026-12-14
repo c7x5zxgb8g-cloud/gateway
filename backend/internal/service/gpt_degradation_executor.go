@@ -138,11 +138,13 @@ func (e *OpenAICodexDegradationProbeExecutor) ExecuteReasoningProbe(
 				},
 			},
 		},
-		"reasoning": map[string]any{
-			"effort": effort,
-		},
 		"stream": true,
 		"store":  false,
+	}
+	if !strings.EqualFold(effort, "default") && !strings.EqualFold(effort, "none") {
+		payload["reasoning"] = map[string]any{
+			"effort": effort,
+		}
 	}
 
 	payloadBytes, err := json.Marshal(payload)

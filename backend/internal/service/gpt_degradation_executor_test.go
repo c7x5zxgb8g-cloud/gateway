@@ -319,3 +319,38 @@ func TestGPTDegradationExecutor_Non2xxAndStreamErrorReturnError(t *testing.T) {
 		require.Nil(t, resp)
 	})
 }
+
+func TestGPTDegradationExecutor_ReasoningEffortDefaultAndNoneOmitted(t *testing.T) {
+	account := &Account{
+		ID:       47,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Status:   StatusActive,
+	}
+
+	for _, effort := range []string{"none", "default"} {
+		t.Run("effort="+effort, func(t *testing.T) {
+			upstream := &stubGPTDegradationHTTPUpstream{
+				respStatus: http.StatusOK,
+				respBody:   "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.4\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"1 2 3\"}]}]}}\n\n",
+			}
+			exec := newOpenAICodexDegradationProbeExecutorWithTokenGetter(
+				&stubGPTDegradationTokenGetter{token: "tok"},
+				upstream,
+				nil,
+			)
+			_, err := exec.ExecuteReasoningProbe(context.Background(), account, GPTDegradationProbeRequest{
+				Model:           "gpt-5.4",
+				ReasoningEffort: effort,
+				Prompt:          "pick random numbers",
+			})
+			require.NoError(t, err)
+			require.Len(t, upstream.doWithCalls, 1)
+
+			var payload map[string]any
+			require.NoError(t, json.Unmarshal([]byte(upstream.doWithCalls[0].body), &payload))
+			_, hasReasoning := payload["reasoning"]
+			require.False(t, hasReasoning)
+		})
+	}
+}

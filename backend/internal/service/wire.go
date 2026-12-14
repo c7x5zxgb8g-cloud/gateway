@@ -1256,7 +1256,14 @@ func ProvideGPTDegradationService(
 	if settingService != nil {
 		cfgProvider = settingService.GetGPTDegradationConfig
 	}
-	return NewGPTDegradationService(accountRepo, migrationRepo, groupRepo, probeExecutor, cfgProvider)
+	return NewGPTDegradationService(
+		accountRepo,
+		migrationRepo,
+		groupRepo,
+		probeExecutor,
+		cfgProvider,
+		WithGPTDegradationDubiasVerifier(NewDubiasFingerprintVerifier()),
+	)
 }
 
 // ProvideOpenAIGatewayService wires optional PR-7 passive degradation telemetry
