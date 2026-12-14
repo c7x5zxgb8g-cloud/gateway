@@ -242,7 +242,7 @@ func makeOpenAIOAuthAccount(id int64, groupIDs []int64, planType string) *Accoun
 func TestGPTDegradationConfig_DefaultsNormalizeValidate(t *testing.T) {
 	def := DefaultGPTDegradationConfig()
 	require.False(t, def.Enabled)
-	require.Equal(t, "gpt-6.1-sol", def.ProbeModel)
+	require.Equal(t, "gpt-6.3-astra", def.ProbeModel)
 	require.Equal(t, "medium", def.ProbeReasoningEffort)
 	require.Equal(t, GPTDegradationChallengeModeBank, def.ChallengeMode)
 	require.Len(t, def.Challenges, 1)
@@ -348,7 +348,7 @@ func TestGPTDegradationConfig_DefaultsNormalizeValidate(t *testing.T) {
 		DubiasExpectedModels:  []string{"  gpt-5.4 ", ""},
 	}
 	wild.Normalize()
-	require.Equal(t, "gpt-6.1-sol", wild.ProbeModel)
+	require.Equal(t, "gpt-6.3-astra", wild.ProbeModel)
 	require.Equal(t, "medium", wild.ProbeReasoningEffort)
 	require.Equal(t, GPTDegradationChallengeModeBank, wild.ChallengeMode)
 	require.Len(t, wild.Challenges, 1)
@@ -1381,7 +1381,7 @@ func TestGPTDegradationService_DubiasCascadeDualVerification(t *testing.T) {
 
 	t.Run("primary fail + dubias skipped_unenrolled falls back to 2-strike PR-7 flow", func(t *testing.T) {
 		store, cfg := setup(t)
-		cfg.ProbeModel = "gpt-6.1-sol"
+		cfg.ProbeModel = "gpt-6.9-unreleased"
 		store.putAccount(makeOpenAIOAuthAccount(205, []int64{10}, "plus"))
 		exec := &fakeGPTProbeExecutor{
 			handler: func(_ context.Context, _ *Account, req GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {

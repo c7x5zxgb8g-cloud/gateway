@@ -200,13 +200,13 @@ func TestSettingService_GPTDegradationConfig_HotCacheAndSave(t *testing.T) {
 	cfg1 := svc.GetGPTDegradationConfig(context.Background())
 	require.NotNil(t, cfg1)
 	require.False(t, cfg1.Enabled)
-	require.Equal(t, "gpt-6.1-sol", cfg1.ProbeModel)
+	require.Equal(t, "gpt-6.3-astra", cfg1.ProbeModel)
 	require.Equal(t, int32(1), repo.getValueHits.Load())
 
 	// 2. Second read hits cache (no extra DB read) and returns a clone
 	cfg1.ProbeModel = "mutated-by-caller"
 	cfg2 := svc.GetGPTDegradationConfig(context.Background())
-	require.Equal(t, "gpt-6.1-sol", cfg2.ProbeModel)
+	require.Equal(t, "gpt-6.3-astra", cfg2.ProbeModel)
 	require.Equal(t, int32(1), repo.getValueHits.Load())
 
 	// 3. Invalid config fails validation without persisting

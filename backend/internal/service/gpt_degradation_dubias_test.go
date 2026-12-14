@@ -125,6 +125,63 @@ func TestDubiasFingerprintVerifier_MatchAndDatedSnapshotAndCaching(t *testing.T)
 	require.Equal(t, int32(1), loadCalls.Load())
 }
 
+func TestDubiasFingerprintVerifier_CompactDateSuffixAndMergedAliasNormalization(t *testing.T) {
+	bankResults := []lmfpd.AnalysisResult{
+		{Model: "gpt-6.3-astra", DisplayName: "GPT-6.3 Astra", Family: "gpt-6", Score: 0.92, Probability: probPtr(0.92)},
+		{Model: "gpt-6-astra", DisplayName: "GPT-6 Astra", Family: "gpt-6", Score: 0.08, Probability: probPtr(0.08)},
+	}
+
+	t.Run("compact YYYYMMDD suffix gpt-6.3-astra-20261211 matches gpt-6.3-astra", func(t *testing.T) {
+		det := &fakeDubiasDetector{
+			builtAt: "2026-12-12T00:00:00Z",
+			analyze: func(outputs []lmfpd.Output, _ bool) (*lmfpd.Analysis, error) {
+				return &lmfpd.Analysis{
+					Decision:    "scored",
+					Prediction:  "gpt-6.3-astra",
+					Probability: probPtr(0.95),
+					UsedOutputs: len(outputs),
+					Results:     bankResults,
+				}, nil
+			},
+		}
+		v, _ := newTestDubiasVerifier(det, nil)
+		cfg := DefaultGPTDegradationConfig()
+		cfg.ProbeModel = "gpt-6.3-astra"
+
+		res := v.VerifyModelFingerprint(context.Background(), nil, cfg, "gpt-6.3-astra-20261211", func(_ context.Context, _ GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
+			return &GPTDegradationProbeResponse{OutputText: "10 20 30"}, nil
+		})
+		require.Equal(t, GPTDegradationDubiasVerdictMatch, res.Verdict)
+		require.Contains(t, res.ExpectedModels, "gpt-6.3-astra")
+		require.Contains(t, res.ExpectedModels, "gpt-6.3-astra-20261211")
+	})
+
+	t.Run("merged gpt-6.1-sol resolves to enrolled gpt-6-astra alias", func(t *testing.T) {
+		det := &fakeDubiasDetector{
+			builtAt: "2026-12-12T00:00:00Z",
+			analyze: func(outputs []lmfpd.Output, _ bool) (*lmfpd.Analysis, error) {
+				return &lmfpd.Analysis{
+					Decision:    "scored",
+					Prediction:  "gpt-6-astra",
+					Probability: probPtr(0.89),
+					UsedOutputs: len(outputs),
+					Results:     bankResults,
+				}, nil
+			},
+		}
+		v, _ := newTestDubiasVerifier(det, nil)
+		cfg := DefaultGPTDegradationConfig()
+		cfg.ProbeModel = "gpt-6.1-sol"
+
+		res := v.VerifyModelFingerprint(context.Background(), nil, cfg, "gpt-6.1-sol", func(_ context.Context, _ GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
+			return &GPTDegradationProbeResponse{OutputText: "10 20 30"}, nil
+		})
+		require.Equal(t, GPTDegradationDubiasVerdictMatch, res.Verdict)
+		require.Contains(t, res.ExpectedModels, "gpt-6.1-sol")
+		require.Contains(t, res.ExpectedModels, "gpt-6-astra")
+	})
+}
+
 func TestDubiasFingerprintVerifier_MismatchAndInconclusive(t *testing.T) {
 	bankResults := []lmfpd.AnalysisResult{
 		{Model: "gpt-5.4", Family: "gpt-5", Score: 0.85, Probability: probPtr(0.85)},
@@ -230,10 +287,10 @@ func TestDubiasFingerprintVerifier_ClosedSetGuardSkipsUnenrolledModels(t *testin
 
 	v, _ := newTestDubiasVerifier(det, nil)
 	cfg := DefaultGPTDegradationConfig()
-	cfg.ProbeModel = "gpt-6.1-sol" // NOT in bankResults
+	cfg.ProbeModel = "gpt-6.9-unreleased" // NOT in bankResults
 
 	var probeCalls int
-	res1 := v.VerifyModelFingerprint(context.Background(), nil, cfg, "gpt-6.1-sol", func(_ context.Context, _ GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
+	res1 := v.VerifyModelFingerprint(context.Background(), nil, cfg, "gpt-6.9-unreleased", func(_ context.Context, _ GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
 		probeCalls++
 		return &GPTDegradationProbeResponse{OutputText: "1 2 3"}, nil
 	})
@@ -243,7 +300,7 @@ func TestDubiasFingerprintVerifier_ClosedSetGuardSkipsUnenrolledModels(t *testin
 
 	// Second check on the same bank build must short-circuit with 0 upstream probes!
 	probeCalls = 0
-	res2 := v.VerifyModelFingerprint(context.Background(), nil, cfg, "gpt-6.1-sol", func(_ context.Context, _ GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
+	res2 := v.VerifyModelFingerprint(context.Background(), nil, cfg, "gpt-6.9-unreleased", func(_ context.Context, _ GPTDegradationProbeRequest) (*GPTDegradationProbeResponse, error) {
 		probeCalls++
 		return &GPTDegradationProbeResponse{OutputText: "1 2 3"}, nil
 	})

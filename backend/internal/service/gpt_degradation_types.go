@@ -94,7 +94,7 @@ const (
 )
 
 const (
-	defaultGPTDegradationProbeModel                = "gpt-6.1-sol"
+	defaultGPTDegradationProbeModel                = "gpt-6.3-astra"
 	defaultGPTDegradationReasoningEffort           = "medium"
 	defaultGPTDegradationChallengeMode             = GPTDegradationChallengeModeBank
 	defaultGPTDegradationIntervalMinutes           = 180

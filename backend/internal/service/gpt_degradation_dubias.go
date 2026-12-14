@@ -17,7 +17,11 @@ const (
 	dubiasBankLoadTimeout    = 30 * time.Second
 )
 
-var trailingDateSuffixRE = regexp.MustCompile(`-\d{4}-\d{2}-\d{2}$`)
+var trailingDateSuffixRE = regexp.MustCompile(`-(?:\d{4}-\d{2}-\d{2}|\d{8})$`)
+
+var dubiasMergedModelAliases = map[string]string{
+	"gpt-6.1-sol": "gpt-6-astra",
+}
 
 type dubiasDetector interface {
 	BuiltAt() string
@@ -392,6 +396,16 @@ func resolveDubiasExpectedModels(cfg *GPTDegradationConfig, observedModel string
 			if _, exists := seen[base]; !exists {
 				seen[base] = struct{}{}
 				out = append(out, base)
+			}
+		}
+		lookup := base
+		if lookup == "" {
+			lookup = norm
+		}
+		if alias, ok := dubiasMergedModelAliases[lookup]; ok {
+			if _, exists := seen[alias]; !exists {
+				seen[alias] = struct{}{}
+				out = append(out, alias)
 			}
 		}
 	}
