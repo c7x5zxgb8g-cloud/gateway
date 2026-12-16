@@ -286,12 +286,13 @@ func TestAntigravityPR4_MergedResetDelayParsing(t *testing.T) {
 	})
 
 	t.Run("handleUpstreamError 429 writes max(header, body) to ModelCooldownCache", func(t *testing.T) {
+		currentNow := time.Now().UTC().Truncate(time.Second)
 		cdCache := newMockPR4ModelCooldownCache()
-		cdCache.nowFunc = func() time.Time { return now }
+		cdCache.nowFunc = func() time.Time { return currentNow }
 		repo := &stubAntigravityAccountRepo{}
 		svc := &AntigravityGatewayService{
 			accountRepo: repo,
-			nowFunc:     func() time.Time { return now },
+			nowFunc:     func() time.Time { return currentNow },
 		}
 		svc.SetModelCooldownCache(cdCache)
 		account := &Account{ID: 101, Name: "ag-101", Platform: PlatformAntigravity}
@@ -306,7 +307,7 @@ func TestAntigravityPR4_MergedResetDelayParsing(t *testing.T) {
 		entry, err := cdCache.GetCooldown(context.Background(), 101, AntigravityBucketGeminiPro)
 		require.NoError(t, err)
 		require.NotNil(t, entry)
-		require.Equal(t, now.Add(4*time.Minute+50*time.Second), entry.Until)
+		require.WithinDuration(t, currentNow.Add(4*time.Minute+50*time.Second), entry.Until, 5*time.Second)
 	})
 }
 

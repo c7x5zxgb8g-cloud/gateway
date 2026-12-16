@@ -23,7 +23,12 @@ import (
 // 选中的后缀在映射表里不存在时按 high → medium → low → tiered 的顺序降级到存在的变体。
 // 显式映射（裸名本身在 model_mapping 里）始终优先，行为与现在完全一致。
 
-var geminiThinkingVariantSuffixes = []string{"-low", "-medium", "-high", "-tiered", "-minimal", "-xhigh"}
+// geminiThinkingTierSuffixes 是 Gemini 模型 ID 上表示思考档位的全部后缀（统一小写）。
+// Antigravity 目录除 -low/-medium/-high/-tiered 外还会登记 -xhigh 等档位（如 gemini-4-neon-xhigh），
+// 判断“是否已带档位后缀”、出站是否叠加 thinkingLevel、以及用量审计识别档位变体都以此为准。
+// 注意：裸名自动解析时的候选档位顺序是另一份列表（见 resolveGeminiThinkingVariantForLevel），
+// 不会因为这里多列了后缀而主动升档。
+var geminiThinkingTierSuffixes = []string{"-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-tiered"}
 
 const (
 	geminiThinkingBudgetLowMax    = 1024
@@ -43,22 +48,35 @@ func activeGeminiThinkingVariantSuffixes(ctx context.Context) []string {
 	if spec := antigravity.ResolveProtocolSpec(ctx); spec != nil && len(spec.ThinkingWire.VariantSuffixes) > 0 {
 		return spec.ThinkingWire.VariantSuffixes
 	}
-	return geminiThinkingVariantSuffixes
+	return geminiThinkingTierSuffixes
 }
 
 // hasGeminiThinkingVariantSuffix 判断模型名是否已经带了思考深度后缀。
+// 已带后缀（包括 -xhigh）的模型名不再参与裸名变体解析，直接走常规映射。
 func hasGeminiThinkingVariantSuffix(model string) bool {
 	return hasGeminiThinkingVariantSuffixWithContext(context.Background(), model)
 }
 
 func hasGeminiThinkingVariantSuffixWithContext(ctx context.Context, model string) bool {
-	lower := strings.ToLower(strings.TrimSpace(model))
-	for _, suffix := range activeGeminiThinkingVariantSuffixes(ctx) {
-		if suffix != "" && strings.HasSuffix(lower, strings.ToLower(suffix)) {
-			return true
+	_, ok := trimGeminiThinkingTierSuffixWithContext(ctx, strings.TrimSpace(model))
+	return ok
+}
+
+// trimGeminiThinkingTierSuffix 去掉 Gemini 模型 ID 末尾的思考档位后缀，返回 (基础模型名, 是否带后缀)。
+// 比较不区分大小写，返回的基础模型名保留原始大小写；去掉后缀后为空的名字不视为档位变体。
+func trimGeminiThinkingTierSuffix(model string) (string, bool) {
+	return trimGeminiThinkingTierSuffixWithContext(context.Background(), model)
+}
+
+func trimGeminiThinkingTierSuffixWithContext(ctx context.Context, model string) (string, bool) {
+	lower := strings.ToLower(model)
+	for _, rawSuffix := range activeGeminiThinkingVariantSuffixes(ctx) {
+		suffix := strings.ToLower(strings.TrimSpace(rawSuffix))
+		if suffix != "" && strings.HasSuffix(lower, suffix) && len(model) > len(suffix) {
+			return model[:len(model)-len(suffix)], true
 		}
 	}
-	return false
+	return model, false
 }
 
 // extractGeminiThinkingVariantSuffix 从模型名末尾提取思考档位后缀对应的逻辑档位（如 "-xhigh" -> "xhigh"）。

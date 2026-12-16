@@ -488,7 +488,7 @@ func TestAntigravityPR4_ShouldMarkCreditsExhausted_G1BalanceOverridesRetryInfo(t
 }
 
 func TestAntigravityPR4_AttemptCreditsOveragesRetry_G1BalanceWrites5hCooldownAndFailover(t *testing.T) {
-	fixedNow := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	fixedNow := time.Now().UTC().Truncate(time.Second)
 	g1Body := `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Insufficient G1 credits balance","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INSUFFICIENT_G1_CREDITS_BALANCE"}]}}`
 
 	upstream := &mockSmartRetryUpstream{
@@ -560,7 +560,7 @@ func TestAntigravityPR4_AttemptCreditsOveragesRetry_G1BalanceWrites5hCooldownAnd
 }
 
 func TestAntigravityPR4_HandleInsufficientG1CreditsBalance_DirectHelper(t *testing.T) {
-	fixedNow := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	fixedNow := time.Now().UTC().Truncate(time.Second)
 	cooldown := &pr4MockCooldownCache{}
 	rlSvc := NewRateLimitService(nil, nil, &config.Config{}, nil, nil)
 	rlSvc.SetModelCooldownCache(cooldown)
