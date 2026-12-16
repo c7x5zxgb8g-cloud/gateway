@@ -192,7 +192,7 @@ func DefaultProtocolSpec() *ProtocolSpec {
 				"high":    json.RawMessage(`"HIGH"`),
 				"xhigh":   json.RawMessage(`100`),
 			},
-			VariantSuffixes:       []string{"-low", "-medium", "-high", "-tiered", "-minimal", "-xhigh"},
+			VariantSuffixes:       []string{"-low", "-medium", "-high", "-tiered", "-minimal", "-xhigh", "-max"},
 			SliceToolDeclarations: true,
 		},
 	}
