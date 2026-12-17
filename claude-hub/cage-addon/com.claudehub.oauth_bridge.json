@@ -1,0 +1,9 @@
+{
+  "name": "com.claudehub.oauth_bridge",
+  "description": "Claude Hub OAuth callback bridge",
+  "path": "/usr/local/lib/cage-oauth-bridge.py",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://afppkjkiaicihnljnogopohkcbjahkak/"
+  ]
+}

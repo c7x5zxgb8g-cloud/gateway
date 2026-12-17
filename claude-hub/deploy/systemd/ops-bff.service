@@ -1,0 +1,18 @@
+[Unit]
+Description=Claude Hub Ops-BFF Orchestrator
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+SupplementaryGroups=kvm docker
+WorkingDirectory=/opt/claude-hub
+EnvironmentFile=/opt/claude-hub/deploy/ops-bff.env
+ExecStart=/opt/claude-hub/bin/ops-bff
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

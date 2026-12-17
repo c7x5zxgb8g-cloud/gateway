@@ -1,0 +1,791 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Claude Hub · 隔离上号与号池运维台</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.5;
+    }
+    .container { max-width: 1280px; margin: 0 auto; padding: 20px; }
+    .header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 20px;
+    }
+    .header h1 { margin: 0; font-size: 20px; display: flex; align-items: center; gap: 10px; }
+    .badge {
+      display: inline-flex; align-items: center; padding: 2px 10px; border-radius: 999px;
+      font-size: 12px; font-weight: 600; background: #1e293b; border: 1px solid var(--border);
+    }
+    .badge.ok { color: var(--ok); border-color: rgba(34,197,94,.4); background: rgba(34,197,94,.1); }
+    .badge.warn { color: var(--warn); border-color: rgba(245,158,11,.4); background: rgba(245,158,11,.1); }
+    .badge.err { color: var(--err); border-color: rgba(239,68,68,.4); background: rgba(239,68,68,.1); }
+    .btn {
+      cursor: pointer; border: 1px solid var(--border); background: #263349; color: var(--text);
+      padding: 7px 14px; border-radius: 8px; font-size: 13px; font-weight: 500; transition: .15s;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--accent); background: #2d3f5a; }
+    .btn.primary { background: #0284c7; border-color: #0ea5e9; color: #fff; }
+    .btn.primary:hover:not(:disabled) { background: #0369a1; }
+    .btn.danger { background: rgba(239,68,68,.18); border-color: rgba(239,68,68,.5); color: #fecaca; }
+    .btn:disabled { opacity: .45; cursor: not-allowed; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin-bottom: 20px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+    }
+    .card h2 { margin: 0 0 12px 0; font-size: 15px; color: #e2e8f0; display: flex; justify-content: space-between; align-items: center; }
+    .kv { display: flex; justify-content: space-between; font-size: 13px; margin: 6px 0; color: var(--muted); }
+    .kv strong { color: var(--text); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    input, select {
+      background: #0f172a; border: 1px solid var(--border); color: var(--text);
+      padding: 7px 10px; border-radius: 8px; font-size: 13px; width: 100%;
+    }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .hidden { display: none !important; }
+    .login-box { max-width: 380px; margin: 100px auto; }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(2,6,23,.85); z-index: 50;
+      display: flex; align-items: center; justify-content: center; padding: 16px;
+    }
+    .modal {
+      width: min(1240px, 98vw); height: min(860px, 94vh); background: var(--card);
+      border: 1px solid var(--border); border-radius: 14px; display: flex; flex-direction: column; overflow: hidden;
+    }
+    .modal-head {
+      padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    }
+    .modal-body { flex: 1; display: grid; grid-template-columns: 1fr 330px; min-height: 0; }
+    #vnc-screen { background: #000; width: 100%; height: 100%; overflow: hidden; position: relative; }
+    .side-panel { border-left: 1px solid var(--border); padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
+    .alert { padding: 10px 12px; border-radius: 8px; font-size: 13px; border: 1px solid var(--border); background: #0f172a; }
+    @media (max-width: 900px) { .modal-body { grid-template-columns: 1fr; grid-template-rows: 1fr auto; } }
+  </style>
+</head>
+<body>
+  <div id="login-view" class="login-box card hidden">
+    <h2>🔐 登录 Claude Hub 隔离运维台</h2>
+    <p style="font-size:13px;color:var(--muted)">Gateway 主后台在 <a href="/" style="color:var(--accent)">/</a>，此处为 Cage 隔离上号与代理同源管理台。</p>
+    <div style="display:flex;flex-direction:column;gap:10px">
+      <input id="login-pass" type="password" placeholder="输入 Ops 控制台密码" />
+      <button class="btn primary" onclick="doLogin()">登录</button>
+      <div id="login-err" style="color:var(--err);font-size:13px"></div>
+    </div>
+  </div>
+
+  <div id="app-view" class="container hidden">
+    <div class="header">
+      <h1>
+        🦀 Claude Hub · 隔离上号与运维台
+        <span id="gw-badge" class="badge">Gateway 检测中</span>
+        <span id="cage-badge" class="badge">Cage 检测中</span>
+      </h1>
+      <div class="row">
+        <a class="btn" href="/" target="_blank">打开 Gateway 管理后台 ↗</a>
+        <button class="btn" onclick="refreshOverview()">刷新状态</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>1. Claude-Cage 隔离引擎状态</h2>
+        <div class="kv"><span>账户状态</span><strong id="cage-acc-state">-</strong></div>
+        <div class="kv"><span>Debian VM 状态</span><strong id="cage-vm-state">-</strong></div>
+        <div class="kv"><span>活跃隔离浏览器</span><strong id="cage-active-count">0 / 1</strong></div>
+        <div id="cage-err" class="alert hidden" style="color:var(--warn);margin-top:8px"></div>
+        <div id="cage-unlock-row" class="row hidden" style="margin-top:12px">
+          <input id="cage-unlock-pw" type="password" placeholder="Cage 主密码" style="flex:1;min-width:130px" />
+          <button class="btn primary" onclick="unlockCage()">解锁</button>
+        </div>
+        <details style="margin-top:12px;font-size:13px;color:var(--muted)">
+          <summary style="cursor:pointer;user-select:none">高级维护（通常无需手动操作）</summary>
+          <div class="row" style="margin-top:10px">
+            <button class="btn" onclick="syncProxies()">同步代理 → Cage</button>
+            <button class="btn" onclick="installAddon()">注入抓码扩展</button>
+            <button class="btn" onclick="cageStart()">启动 VM</button>
+            <button class="btn danger" onclick="cageStop()">停止 VM 释放内存</button>
+          </div>
+          <div id="cage-maint-msg" style="font-size:12px;color:var(--muted);margin-top:6px"></div>
+        </details>
+      </div>
+
+      <div class="card">
+        <h2>2. 新增静态代理（自动同源写入双端）</h2>
+        <input id="px-uri" placeholder="快速粘贴: socks5://user:pass@host:port（自动填充下方）" oninput="parseProxyURI()" onpaste="setTimeout(parseProxyURI, 0)" style="margin-bottom:8px" />
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <input id="px-name" placeholder="名称 (如 us-isp-01)" />
+          <select id="px-proto">
+            <option value="socks5">socks5</option>
+            <option value="socks5h">socks5h</option>
+            <option value="http">http</option>
+            <option value="https">https</option>
+          </select>
+          <input id="px-host" placeholder="IP / 主机" />
+          <input id="px-port" type="number" placeholder="端口" />
+          <input id="px-user" placeholder="用户名 (可选)" />
+          <input id="px-pass" type="password" placeholder="密码 (可选)" />
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button class="btn primary" onclick="createProxy()">创建并同步到 Cage</button>
+          <span id="px-msg" style="font-size:12px;color:var(--muted)"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>3. 一键隔离上号（同平台 1 代理 : 1 账号）</h2>
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <select id="onboard-platform" onchange="onPlatformChange()">
+            <option value="anthropic">Claude / Anthropic OAuth (Claude Code)</option>
+            <option value="openai">OpenAI / Codex OAuth (ChatGPT Plus/Pro/Team)</option>
+            <option value="gemini">Google Gemini OAuth (Google One / Code Assist)</option>
+            <option value="antigravity">Google Antigravity OAuth (Cloud AI Companion)</option>
+          </select>
+          <div id="gemini-opts" class="hidden">
+            <select id="onboard-gemini-type" onchange="onPlatformChange()">
+              <option value="google_one">Google One / 个人账号（免 Project ID，推荐）</option>
+              <option value="code_assist">Gemini CLI Code Assist（GCP 项目）</option>
+              <option value="ai_studio">AI Studio（需网关配置自定义 OAuth Client）</option>
+            </select>
+          </div>
+          <div id="project-id-row" class="hidden">
+            <input id="onboard-project-id" placeholder="GCP Project ID（可选，留空自动探测）" />
+          </div>
+          <select id="onboard-proxy"></select>
+          <div class="row">
+            <input id="onboard-name" placeholder="账号备注名 (留空则取邮箱)" style="flex:1" />
+            <select id="onboard-max-sess" style="width:150px">
+              <option value="1">max_sessions = 1</option>
+              <option value="2">max_sessions = 2</option>
+            </select>
+          </div>
+          <button class="btn primary" onclick="startOnboard('create', 0, 0)">🚀 一键自动准备并拉起隔离浏览器</button>
+          <div id="onboard-msg" style="font-size:12px;color:var(--err)"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:20px">
+      <h2>Gateway 多平台 OAuth 账号池与 Cage 隔离档案映射</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>平台</th>
+            <th>账号名称 / 邮箱</th>
+            <th>状态</th>
+            <th>绑定静态代理 (IP)</th>
+            <th>Priority / 并发</th>
+            <th>Cage 浏览器档案</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="accounts-tbody"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>静态代理池（同平台 1:1 占用检测）</span>
+        <span id="proxy-table-msg" style="font-size:12px;color:var(--muted);font-weight:normal"></span>
+      </h2>
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>名称</th>
+            <th>协议 & 地址</th>
+            <th>状态</th>
+            <th>绑定账号</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="proxies-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Interactive noVNC Onboarding Modal -->
+  <div id="vnc-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <div class="row">
+          <strong id="modal-title">隔离浏览器上号</strong>
+          <span id="modal-status-badge" class="badge warn">准备中</span>
+        </div>
+        <div class="row">
+          <button class="btn" onclick="fitVncSize()">自适应窗口</button>
+          <button class="btn danger" onclick="closeModalAndStop()">关闭并回收浏览器内存</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div id="vnc-screen"></div>
+        <div class="side-panel">
+          <div class="alert">
+            <div style="font-weight:600;margin-bottom:4px">当前阶段</div>
+            <div id="modal-step" style="color:var(--accent)">正在连接...</div>
+          </div>
+          <div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:4px">发送剪贴板文本到远程浏览器（粘贴邮箱/密码）</div>
+            <div class="row">
+              <input id="clip-text" placeholder="输入后点击发送到剪贴板" style="flex:1" />
+              <button class="btn" onclick="sendClipboard()">发送</button>
+            </div>
+          </div>
+          <div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:4px">OAuth 授权链接（自动推送失败时可复制）</div>
+            <div id="modal-auth-url" class="alert mono">-</div>
+          </div>
+          <div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:4px">手动授权码兜底（若未自动捕获）</div>
+            <div class="row">
+              <input id="manual-code" placeholder="粘贴完整回调链接 (http://localhost:... / codeassist...) 或 code" style="flex:1" />
+              <button class="btn primary" onclick="submitManualCode()">提交</button>
+            </div>
+          </div>
+          <div id="modal-error" class="alert hidden" style="color:var(--err);border-color:rgba(239,68,68,.5)"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    import RFB from "/onboard/novnc/core/rfb.js";
+
+    let currentTaskId = null;
+    let currentDesktopId = null;
+    let vncConnectedDesktopId = null;
+    let pollTimer = null;
+    let rfb = null;
+    let overviewCache = null;
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+        ...opts
+      });
+      if (res.status === 401) {
+        showLogin();
+        throw new Error("未登录");
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+      return data;
+    }
+
+    function showLogin() {
+      document.getElementById("login-view").classList.remove("hidden");
+      document.getElementById("app-view").classList.add("hidden");
+    }
+
+    function showApp() {
+      document.getElementById("login-view").classList.add("hidden");
+      document.getElementById("app-view").classList.remove("hidden");
+    }
+
+    window.doLogin = async () => {
+      const password = document.getElementById("login-pass").value;
+      try {
+        await api("/onboard/api/auth", { method: "POST", body: JSON.stringify({ password }) });
+        showApp();
+        await refreshOverview();
+      } catch (e) {
+        document.getElementById("login-err").textContent = e.message;
+      }
+    };
+
+    window.refreshOverview = async () => {
+      try {
+        const d = await api("/onboard/api/overview");
+        overviewCache = d;
+        const gwBadge = document.getElementById("gw-badge");
+        gwBadge.textContent = d.gateway_ok ? "Gateway 正常" : "Gateway 异常";
+        gwBadge.className = "badge " + (d.gateway_ok ? "ok" : "err");
+
+        const cageBadge = document.getElementById("cage-badge");
+        const unlocked = d.cage_account?.unlocked;
+        const vmRunning = d.cage_runtime?.ready || d.cage_runtime?.vm_running;
+        cageBadge.textContent = unlocked ? (vmRunning ? "Cage 已解锁 · VM 就绪" : "Cage 已解锁 · VM 未启动") : "Cage 未解锁";
+        cageBadge.className = "badge " + (unlocked && vmRunning ? "ok" : "warn");
+
+        document.getElementById("cage-acc-state").textContent = unlocked ? `已解锁 (${d.cage_account?.username || "admin"})` : "锁定中";
+        let vmText = d.cage_runtime?.ready ? "Ready" : (d.cage_runtime?.vm_running ? "Starting" : "Stopped");
+        if (d.cage_runtime?.job?.running && d.cage_runtime?.job?.message) {
+          vmText += ` (${d.cage_runtime.job.message})`;
+        }
+        document.getElementById("cage-vm-state").textContent = vmText;
+        document.getElementById("cage-active-count").textContent = `${(d.active_locks || []).length} / ${d.max_active_browsers || 1}`;
+        document.getElementById("cage-unlock-row").classList.toggle("hidden", !!unlocked);
+
+        const errEl = document.getElementById("cage-err");
+        if (d.cage_error || d.gateway_error) {
+          errEl.textContent = [d.gateway_error, d.cage_error].filter(Boolean).join(" | ");
+          errEl.classList.remove("hidden");
+        } else {
+          errEl.classList.add("hidden");
+        }
+
+        renderTables(d);
+      } catch (e) {
+        console.error(e);
+      }
+    };
+
+    const PLATFORM_LABELS = {
+      anthropic: "Claude",
+      openai: "OpenAI / Codex",
+      gemini: "Gemini",
+      antigravity: "Antigravity"
+    };
+    const SUPPORTED_PLATFORMS = new Set(["anthropic", "openai", "gemini", "antigravity"]);
+
+    function selectedPlatform() {
+      return document.getElementById("onboard-platform")?.value || "anthropic";
+    }
+
+    window.onPlatformChange = () => {
+      const p = selectedPlatform();
+      const gt = document.getElementById("onboard-gemini-type")?.value || "google_one";
+      document.getElementById("gemini-opts")?.classList.toggle("hidden", p !== "gemini");
+      document.getElementById("project-id-row")?.classList.toggle(
+        "hidden",
+        !((p === "gemini" && gt === "code_assist") || p === "antigravity")
+      );
+      document.getElementById("onboard-max-sess")?.classList.toggle("hidden", p !== "anthropic");
+      if (overviewCache) {
+        renderTables(overviewCache);
+      }
+    };
+
+    function renderTables(d) {
+      const proxies = d.proxies || [];
+      const curPlatform = selectedPlatform();
+      const accounts = (d.accounts || []).filter(a => SUPPORTED_PLATFORMS.has(a.platform) && a.type === "oauth");
+      const desktops = d.cage_desktops || [];
+      const desktopById = Object.fromEntries(desktops.map(x => [x.id, x]));
+      const accMap = d.account_desktop_map || {};
+      const proxyById = Object.fromEntries(proxies.map(p => [p.id, p]));
+      const activeAccounts = accounts.filter(a => a.proxy_id && a.status !== "disabled");
+
+      const sel = document.getElementById("onboard-proxy");
+      const prev = sel.value;
+      sel.innerHTML = proxies.map(p => {
+        const owners = activeAccounts.filter(a => a.proxy_id === p.id);
+        const samePlatformOwner = owners.find(a => a.platform === curPlatform);
+        const otherLabels = owners.filter(a => a.platform !== curPlatform).map(a => PLATFORM_LABELS[a.platform] || a.platform);
+        const suffix = samePlatformOwner
+          ? " [当前平台已占用]"
+          : (otherLabels.length > 0 ? ` [当前平台可用 · 已绑 ${otherLabels.join("/")}]` : " [空闲]");
+        return `<option value="${p.id}" ${samePlatformOwner ? "disabled" : ""}>#${p.id} ${escapeHtml(p.name)} (${escapeHtml(p.protocol)}://${escapeHtml(p.host)}:${p.port})${escapeHtml(suffix)}</option>`;
+      }).join("") || `<option value="">请先新增静态代理</option>`;
+      if (prev && Array.from(sel.options).some(o => o.value === prev && !o.disabled)) {
+        sel.value = prev;
+      } else {
+        const firstEnabled = Array.from(sel.options).find(o => !o.disabled && o.value);
+        if (firstEnabled) sel.value = firstEnabled.value;
+      }
+
+      const atb = document.getElementById("accounts-tbody");
+      atb.innerHTML = accounts.map(a => {
+        const px = a.proxy_id ? proxyById[a.proxy_id] : null;
+        const did = accMap[a.id] || "";
+        const desk = did ? desktopById[did] : null;
+        const statusCls = a.status === "active" ? "ok" : "err";
+        const pLabel = PLATFORM_LABELS[a.platform] || a.platform;
+        const emailText = a.extra?.email || a.extra?.email_address || "";
+        return `<tr>
+          <td>#${a.id}</td>
+          <td><span class="badge">${escapeHtml(pLabel)}</span></td>
+          <td><strong>${escapeHtml(a.name)}</strong><div style="font-size:11px;color:var(--muted)">${escapeHtml(emailText)}</div></td>
+          <td><span class="badge ${statusCls}">${escapeHtml(a.status)}</span></td>
+          <td>${px ? `${escapeHtml(px.host)}:${px.port}` : "-"}</td>
+          <td>P=${a.priority} / C=${a.concurrency}</td>
+          <td>${did ? `<code>${did.slice(0,8)}...</code> ${desk?.running ? '<span class="badge ok">运行中</span>' : '<span class="badge">休眠</span>'}` : "未绑定"}</td>
+          <td class="row">
+            <button class="btn primary" onclick="startOnboard('reauth', ${a.proxy_id || 0}, ${a.id}, '${escapeHtml(a.platform)}')">重授权</button>
+            ${did ? `<button class="btn" onclick="openInspect('${did}', '账号 #${a.id} 排障')">排障打开</button>` : ""}
+          </td>
+        </tr>`;
+      }).join("") || `<tr><td colspan="8" style="color:var(--muted)">暂无 OAuth 账号</td></tr>`;
+
+      const ptb = document.getElementById("proxies-tbody");
+      ptb.innerHTML = proxies.map(p => {
+        const owners = activeAccounts.filter(a => a.proxy_id === p.id);
+        const samePlatformOwner = owners.find(a => a.platform === curPlatform);
+        const ownersHtml = owners.length > 0
+          ? owners.map(o => `<div><span class="badge">${escapeHtml(PLATFORM_LABELS[o.platform] || o.platform)}</span> #${o.id} ${escapeHtml(o.name)}</div>`).join("")
+          : '<span style="color:var(--ok)">空闲可用</span>';
+        const opsHtml = [
+          (!samePlatformOwner && p.status === 'active')
+            ? `<button class="btn primary" onclick="startOnboard('create', ${p.id}, 0)">用此 IP 上号</button>`
+            : "",
+          owners.length === 0
+            ? `<button class="btn danger" onclick="deleteProxy(${p.id})">删除</button>`
+            : ""
+        ].filter(Boolean).join("");
+        return `<tr>
+          <td>#${p.id}</td>
+          <td>${escapeHtml(p.name)}</td>
+          <td class="mono">${escapeHtml(p.protocol)}://${escapeHtml(p.host)}:${p.port}</td>
+          <td><span class="badge ${p.status === 'active' ? 'ok' : 'warn'}">${escapeHtml(p.status)}</span></td>
+          <td>${ownersHtml}</td>
+          <td>${opsHtml ? `<span class="row">${opsHtml}</span>` : "-"}</td>
+        </tr>`;
+      }).join("") || `<tr><td colspan="6" style="color:var(--muted)">暂无代理</td></tr>`;
+    }
+
+    function escapeHtml(s) {
+      return String(s || "").replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
+    }
+
+    function setMaintMsg(text, isErr = false) {
+      const el = document.getElementById("cage-maint-msg");
+      if (!el) return;
+      el.textContent = text;
+      el.style.color = isErr ? "var(--err)" : "var(--muted)";
+    }
+
+    window.unlockCage = async () => {
+      const password = document.getElementById("cage-unlock-pw").value;
+      try {
+        await api("/onboard/api/cage/unlock", { method: "POST", body: JSON.stringify({ password }) });
+        document.getElementById("cage-unlock-pw").value = "";
+        await refreshOverview();
+      } catch (e) {
+        const errEl = document.getElementById("cage-err");
+        errEl.textContent = e.message;
+        errEl.classList.remove("hidden");
+      }
+    };
+    window.cageStart = async () => {
+      try {
+        await api("/onboard/api/cage/start", { method: "POST" });
+        setMaintMsg("已触发 VM 启动");
+        await refreshOverview();
+      } catch (e) { setMaintMsg(e.message, true); }
+    };
+    window.cageStop = async () => {
+      try {
+        await api("/onboard/api/cage/stop", { method: "POST" });
+        setMaintMsg("已停止 VM");
+        await refreshOverview();
+      } catch (e) { setMaintMsg(e.message, true); }
+    };
+    window.syncProxies = async () => {
+      try {
+        const r = await api("/onboard/api/proxies/sync", { method: "POST" });
+        setMaintMsg(`已同步 ${(r.proxies || []).length} 个静态代理节点到 Claude-Cage`);
+        await refreshOverview();
+      } catch (e) { setMaintMsg(e.message, true); }
+    };
+    window.installAddon = async () => {
+      try {
+        const r = await api("/onboard/api/cage/install-addon", { method: "POST" });
+        setMaintMsg("扩展注入完成: " + (r.output || "OK").trim());
+      } catch (e) { setMaintMsg(e.message, true); }
+    };
+    window.deleteProxy = async (id) => {
+      const msgEl = document.getElementById("proxy-table-msg");
+      if (msgEl) {
+        msgEl.style.color = "var(--muted)";
+        msgEl.textContent = `正在删除代理 #${id}...`;
+      }
+      try {
+        const r = await api(`/onboard/api/proxies/${id}`, { method: "DELETE" });
+        if (msgEl) {
+          msgEl.style.color = r.sync_error ? "var(--warn)" : "var(--ok)";
+          msgEl.textContent = r.sync_error ? `已删除代理 #${id}（同步提示: ${r.sync_error}）` : `已删除代理 #${id}`;
+        }
+        await refreshOverview();
+      } catch (e) {
+        if (msgEl) {
+          msgEl.style.color = "var(--err)";
+          msgEl.textContent = e.message;
+        }
+      }
+    };
+    window.parseProxyURI = () => {
+      const el = document.getElementById("px-uri");
+      if (!el) return;
+      const raw = el.value.trim();
+      if (!raw || !raw.includes("://")) return;
+      try {
+        const u = new URL(raw);
+        const proto = u.protocol.replace(":", "").toLowerCase();
+        if (["socks5", "socks5h", "http", "https"].includes(proto)) {
+          document.getElementById("px-proto").value = proto;
+        }
+        if (u.hostname) {
+          document.getElementById("px-host").value = u.hostname;
+        }
+        if (u.port) {
+          document.getElementById("px-port").value = u.port;
+        }
+        if (u.username) {
+          document.getElementById("px-user").value = decodeURIComponent(u.username);
+        }
+        if (u.password) {
+          document.getElementById("px-pass").value = decodeURIComponent(u.password);
+        }
+        const nameEl = document.getElementById("px-name");
+        if (nameEl && !nameEl.value.trim() && u.hostname) {
+          nameEl.value = `${proto}-${u.hostname}`;
+        }
+      } catch (_) {}
+    };
+    window.createProxy = async () => {
+      const msgEl = document.getElementById("px-msg");
+      if (!document.getElementById("px-host").value.trim() && document.getElementById("px-uri")?.value.trim()) {
+        parseProxyURI();
+      }
+      const body = {
+        name: document.getElementById("px-name").value.trim(),
+        protocol: document.getElementById("px-proto").value,
+        host: document.getElementById("px-host").value.trim(),
+        port: Number(document.getElementById("px-port").value),
+        username: document.getElementById("px-user").value.trim(),
+        password: document.getElementById("px-pass").value.trim()
+      };
+      try {
+        const r = await api("/onboard/api/proxies", { method: "POST", body: JSON.stringify(body) });
+        if (r.sync_error) {
+          msgEl.style.color = "var(--warn)";
+          msgEl.textContent = `已写入 Gateway，但同步到 Cage 失败: ${r.sync_error}`;
+        } else {
+          msgEl.style.color = "var(--ok)";
+          msgEl.textContent = "已创建并同步!";
+        }
+        await refreshOverview();
+      } catch (e) {
+        msgEl.style.color = "var(--err)";
+        msgEl.textContent = e.message;
+      }
+    };
+
+    window.startOnboard = async (mode, proxyId, accountId, forcedPlatform) => {
+      const msgEl = document.getElementById("onboard-msg");
+      if (msgEl) msgEl.textContent = "";
+      const pid = proxyId || Number(document.getElementById("onboard-proxy").value);
+      if (!pid) {
+        if (msgEl) msgEl.textContent = "请选择静态代理节点";
+        return;
+      }
+      const platform = forcedPlatform || selectedPlatform();
+      const geminiOAuthType = platform === "gemini"
+        ? (document.getElementById("onboard-gemini-type")?.value || "google_one")
+        : "";
+      const projectId = (platform === "gemini" || platform === "antigravity")
+        ? (document.getElementById("onboard-project-id")?.value.trim() || "")
+        : "";
+      const req = {
+        mode,
+        platform,
+        gemini_oauth_type: geminiOAuthType,
+        project_id: projectId,
+        gateway_proxy_id: pid,
+        gateway_account_id: accountId || 0,
+        account_name: mode === "reauth" ? "" : document.getElementById("onboard-name").value.trim(),
+        max_sessions: Number(document.getElementById("onboard-max-sess").value || 1)
+      };
+      try {
+        const task = await api("/onboard/api/onboard", { method: "POST", body: JSON.stringify(req) });
+        const titleEl = document.getElementById("modal-title");
+        if (titleEl) {
+          titleEl.textContent = `隔离浏览器上号 · ${PLATFORM_LABELS[task.platform || platform] || platform}`;
+        }
+        openTaskModal(task);
+      } catch (e) {
+        if (msgEl) msgEl.textContent = e.message;
+      }
+    };
+
+    window.openInspect = async (desktopId, title) => {
+      try {
+        await api(`/onboard/api/desktop/${desktopId}/open`, { method: "POST" });
+        openTaskModal({
+          task_id: null,
+          cage_desktop_id: desktopId,
+          status: "inspecting",
+          step_detail: title || "排障浏览器已就绪，完成后请关闭回收内存",
+          auth_url: "-"
+        });
+      } catch (e) {
+        const msgEl = document.getElementById("onboard-msg");
+        if (msgEl) msgEl.textContent = e.message;
+      }
+    };
+
+    function renderPreparingScreen(t) {
+      const container = document.getElementById("vnc-screen");
+      const isFailed = t.status === "failed";
+      const title = isFailed ? "准备阶段失败" : "正在自动准备隔离环境...";
+      const detail = isFailed ? (t.error || t.step_detail || "发生错误") : (t.step_detail || "正在初始化...");
+      const color = isFailed ? "var(--err)" : "var(--accent)";
+      container.innerHTML = `
+        <div style="height:100%;display:flex;align-items:center;justify-content:center;padding:24px;background:#020617">
+          <div class="card" style="max-width:480px;width:100%;text-align:center">
+            <div style="font-size:16px;font-weight:600;margin-bottom:10px">${escapeHtml(title)}</div>
+            <div style="font-size:13px;color:${color};line-height:1.6">${escapeHtml(detail)}</div>
+          </div>
+        </div>`;
+    }
+
+    async function syncModalVnc(t) {
+      if (t.cage_desktop_id) {
+        currentDesktopId = t.cage_desktop_id;
+      }
+      if (!t.cage_desktop_id || t.status === "preparing") {
+        if (rfb) { try { rfb.disconnect(); } catch {} rfb = null; }
+        renderPreparingScreen(t);
+        return;
+      }
+      if ((t.status === "waiting_auth" || t.status === "inspecting") && vncConnectedDesktopId !== t.cage_desktop_id) {
+        vncConnectedDesktopId = t.cage_desktop_id;
+        await connectVNC(t.cage_desktop_id);
+      }
+    }
+
+    async function openTaskModal(task) {
+      currentTaskId = task.task_id;
+      currentDesktopId = task.cage_desktop_id || null;
+      vncConnectedDesktopId = null;
+      document.getElementById("vnc-modal").classList.remove("hidden");
+      document.getElementById("modal-error").classList.add("hidden");
+      updateTaskUI(task);
+      await syncModalVnc(task);
+      if (currentTaskId) {
+        clearInterval(pollTimer);
+        pollTimer = setInterval(pollTask, 1500);
+      }
+    }
+
+    function updateTaskUI(t) {
+      const b = document.getElementById("modal-status-badge");
+      document.getElementById("modal-step").textContent = t.step_detail || t.status;
+      document.getElementById("modal-auth-url").textContent = t.auth_url || "-";
+      if (t.status === "completed") {
+        b.textContent = "入池成功"; b.className = "badge ok";
+      } else if (t.status === "failed") {
+        b.textContent = "失败"; b.className = "badge err";
+      } else if (t.status === "preparing") {
+        b.textContent = "自动准备中"; b.className = "badge warn";
+      } else {
+        b.textContent = t.status; b.className = "badge warn";
+      }
+      const er = document.getElementById("modal-error");
+      if (t.error) {
+        er.textContent = t.error;
+        er.classList.remove("hidden");
+      } else {
+        er.textContent = "";
+        er.classList.add("hidden");
+      }
+    }
+
+    async function pollTask() {
+      if (!currentTaskId) return;
+      try {
+        const t = await api(`/onboard/api/tasks/${currentTaskId}`);
+        updateTaskUI(t);
+        await syncModalVnc(t);
+        if (t.status === "completed" || t.status === "failed") {
+          clearInterval(pollTimer);
+          await refreshOverview();
+        }
+      } catch (e) { console.error(e); }
+    }
+
+    async function connectVNC(desktopId) {
+      const container = document.getElementById("vnc-screen");
+      container.innerHTML = "";
+      if (rfb) { try { rfb.disconnect(); } catch {} rfb = null; }
+      let creds = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          creds = await api(`/onboard/api/desktop/${desktopId}/vnc-credentials`);
+          break;
+        } catch (err) {
+          if (attempt === 2 || !String(err.message || "").includes("409")) throw err;
+          await new Promise(r => setTimeout(r, 1000));
+        }
+      }
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const wsUrl = `${proto}//${location.host}/onboard/api/vnc/${desktopId}`;
+      rfb = new RFB(container, wsUrl, {
+        credentials: { password: creds.password || "" }
+      });
+      rfb.scaleViewport = true;
+      rfb.resizeSession = false;
+      rfb.addEventListener("connect", () => fitVncSize());
+    }
+
+    window.fitVncSize = async () => {
+      if (!currentDesktopId) return;
+      const box = document.getElementById("vnc-screen").getBoundingClientRect();
+      await api(`/onboard/api/desktop/${currentDesktopId}/resize`, {
+        method: "POST",
+        body: JSON.stringify({ width: Math.max(800, Math.floor(box.width)), height: Math.max(600, Math.floor(box.height)), scale: 1 })
+      }).catch(() => {});
+    };
+
+    window.sendClipboard = () => {
+      const text = document.getElementById("clip-text").value;
+      if (rfb && text) {
+        rfb.clipboardPasteFrom(text);
+        document.getElementById("clip-text").value = "";
+      }
+    };
+
+    window.submitManualCode = async () => {
+      if (!currentTaskId) return;
+      const code = document.getElementById("manual-code").value.trim();
+      if (!code) return;
+      const t = await api(`/onboard/api/tasks/${currentTaskId}/manual-code`, {
+        method: "POST", body: JSON.stringify({ code })
+      });
+      updateTaskUI(t);
+    };
+
+    window.closeModalAndStop = async () => {
+      clearInterval(pollTimer);
+      if (rfb) { try { rfb.disconnect(); } catch {} rfb = null; }
+      if (currentDesktopId) {
+        await api(`/onboard/api/desktop/${currentDesktopId}/stop`, { method: "POST" }).catch(() => {});
+      }
+      currentTaskId = null;
+      currentDesktopId = null;
+      vncConnectedDesktopId = null;
+      document.getElementById("vnc-modal").classList.add("hidden");
+      await refreshOverview();
+    };
+
+    (async () => {
+      try {
+        onPlatformChange();
+        await api("/onboard/api/auth/check");
+        showApp();
+        await refreshOverview();
+      } catch {
+        showLogin();
+      }
+    })();
+  </script>
+</body>
+</html>

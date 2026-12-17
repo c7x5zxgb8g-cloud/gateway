@@ -1,0 +1,16 @@
+{
+	auto_https off
+}
+
+:8880 {
+	bind 127.0.0.1
+	encode gzip
+
+	handle /onboard* {
+		reverse_proxy 127.0.0.1:18080
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:8080
+	}
+}

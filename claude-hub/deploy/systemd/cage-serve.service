@@ -1,0 +1,15 @@
+[Unit]
+Description=Claude-Cage Headless Local Controller Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/claude-cage serve
+Restart=always
+RestartSec=5
+Environment=HOME=/home/ubuntu
+Environment=CLAUDE_CAGE_CONFIG=/home/ubuntu/.claude-cage/config.json
+
+[Install]
+WantedBy=default.target

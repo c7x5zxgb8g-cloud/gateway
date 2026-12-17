@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "Claude Hub Multi-OAuth Capture",
+  "version": "2.0.0",
+  "description": "Read-only capture of Claude, OpenAI/Codex, Gemini, and Antigravity OAuth authorization code callbacks for sub2api onboarding.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw8HCROmFzR/hmhEVPljejYB6XC8KRoxsIgl+RVwMJh8nsQrIuQ/g3vW8OQiXowHxj11dOO/RiQsxLF+OH71plBsnZcAZ3PCMq5Ol/+6fBuEi7avgSu0YFK3W0BMjcXG3pZZRWi9jeK76Dw219OcabWNvP1ZUjNyXMZkTAfVujxukwmheQ7nyL/fUZ16dNrfSITHedLb85r5m/HZvfdRSLtb5B3GPIUgokcxlI8oalxIzDRnQaedQd/nqifKU3it/nypq9iDnGWBcDZ4JU+A+hqpw0Kzfpd+3dAp7P3DnwBfc58VZOfvM6ghWO5utEDUhTTlzt62Ei2fCSq6gg+IPFQIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "webNavigation"
+  ],
+  "host_permissions": [
+    "https://platform.claude.com/*",
+    "https://console.anthropic.com/*",
+    "https://codeassist.google.com/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://platform.claude.com/oauth/code/callback*",
+        "https://console.anthropic.com/oauth/code/callback*",
+        "https://codeassist.google.com/authcode*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}
