@@ -124,6 +124,10 @@ CLAUDE.md
 scripts
 !backend/scripts/
 !backend/scripts/resolve-version.sh
+!claude-hub/scripts/
+!claude-hub/scripts/**
+!claude-hub/acp-ant/scripts/
+!claude-hub/acp-ant/scripts/**
 .code-review-state
 #openspec/
 code-reviews/

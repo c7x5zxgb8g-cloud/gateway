@@ -132,12 +132,54 @@ services:
       - caddy_data:/data
       - caddy_config:/config
 
+  acp-ant:
+    build:
+      context: ../acp-ant
+      dockerfile: Dockerfile
+    container_name: claude-hub-acp-ant
+    restart: unless-stopped
+    mem_limit: 2048m
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    ports:
+      - "127.0.0.1:8095:8095"
+    volumes:
+      - acp_ant_data:/data
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - AGY_REQUIRE_PROXY=1
+      - AGY_STRICT_UNIQUE_EXIT_IP=${ACP_ANT_STRICT_UNIQUE_EXIT_IP:-1}
+      - AGY_BLOCK_CLAUDE_CODE=${ACP_ANT_BLOCK_CLAUDE_CODE:-1}
+      - AGY_QUARANTINE_ON_VERIFY=${ACP_ANT_QUARANTINE_ON_VERIFY:-1}
+      - AGY_QUOTA_MIN_REMAINING=${ACP_ANT_QUOTA_MIN_REMAINING:-0.05}
+      - AGY_MIN_INTERVAL_S=${ACP_ANT_MIN_INTERVAL_S:-2.0}
+      - AGY_PREWARM_STAGGER_S=${ACP_ANT_PREWARM_STAGGER_S:-3.0}
+      - AGY_PREWARM_CONCURRENCY=${ACP_ANT_PREWARM_CONCURRENCY:-2}
+      - AGY_MCP_TOOLS=${ACP_ANT_MCP_TOOLS:-1}
+      - AGY_PER_ACCOUNT=${ACP_ANT_PER_ACCOUNT:-1}
+      - AGY_REQUEST_TIMEOUT=${ACP_ANT_REQUEST_TIMEOUT:-290}
+      - AGY_KEEP_HOURS=${ACP_ANT_KEEP_HOURS:-6}
+      - ACPANT_UPDATE_CHECK_HOURS=${ACPANT_UPDATE_CHECK_HOURS:-6}
+    networks:
+      - claude-hub-net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8095/healthz"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
 volumes:
   sub2api_data:
   postgres_data:
   redis_data:
   caddy_data:
   caddy_config:
+  acp_ant_data:
 
 networks:
   claude-hub-net:

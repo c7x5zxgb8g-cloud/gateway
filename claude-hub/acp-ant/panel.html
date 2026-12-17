@@ -1,0 +1,753 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ACP-Ant 控制面板</title>
+<style>
+:root{--bg:#0e1117;--panel:#161b24;--panel2:#1d2430;--line:#2a3342;--text:#e6e9ef;--mute:#8b95a7;--acc:#6aa8ff;--ok:#3ecf8e;--warn:#f5b84b;--bad:#ff6b6b;--off:#6b7280;--r:12px}
+@media (prefers-color-scheme: light){:root{--bg:#f4f6fa;--panel:#fff;--panel2:#f0f3f8;--line:#dde3ec;--text:#1b2230;--mute:#667085;--acc:#2f6fe4}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+a{color:var(--acc)}
+.mask.lv{padding:8px}.mask.lv .modal{width:min(1680px,99vw);max-width:none;padding:10px 14px}
+#lvStage{height:calc(100vh - 190px)}#lvStage.actual{overflow:auto;display:block!important}
+.src{margin-top:10px;padding-top:8px;border-top:1px solid var(--line)}
+button{font:inherit;cursor:pointer;border:1px solid var(--line);background:var(--panel2);color:var(--text);border-radius:8px;padding:6px 12px}
+button:hover{border-color:var(--acc)}
+button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+button.danger{color:var(--bad)}
+button:disabled{opacity:.5;cursor:default}
+input,select,textarea{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;width:100%}
+textarea{min-height:90px;resize:vertical}
+header{position:sticky;top:0;z-index:5;background:var(--panel);border-bottom:1px solid var(--line);padding:10px 18px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header h1{font-size:17px;margin:0;font-weight:650}
+header .sp{flex:1}
+main{max-width:1400px;margin:0 auto;padding:18px}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:99px;font-size:12px;background:var(--panel2);border:1px solid var(--line);color:var(--mute)}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;background:var(--off)}
+.s-ok .dot,.dot.ok{background:var(--ok)}.s-warn .dot,.s-rate .dot,.s-quota .dot{background:var(--warn)}.s-verify .dot,.s-error .dot{background:var(--bad)}.s-off .dot{background:var(--off)}
+.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px}
+.big{font-size:22px;font-weight:650}.mute{color:var(--mute)}.small{font-size:12px}
+.banner{background:rgba(245,184,75,.12);border:1px solid var(--warn);border-radius:var(--r);padding:10px 14px;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px}
+.acc h3{margin:0;font-size:16px}
+.acc .top{display:flex;align-items:center;gap:10px}
+.acc .top .sp{flex:1}
+.acc.off{opacity:.62}
+.row{margin-top:8px}
+.q{margin-top:6px}
+.qg{margin-top:8px}
+.qg b{font-weight:600;font-size:13px}
+.qb{display:grid;grid-template-columns:58px 1fr 46px;gap:8px;align-items:center;font-size:12px;margin-top:4px}
+.bar{height:8px;background:var(--panel2);border-radius:99px;overflow:hidden;border:1px solid var(--line)}
+.bar i{display:block;height:100%;background:var(--ok)}
+.bar i.mid{background:var(--warn)}.bar i.low{background:var(--bad)}
+.acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.acts button{padding:4px 10px;font-size:13px}
+.verify{margin-top:10px;border:1px solid var(--bad);background:rgba(255,107,107,.08);border-radius:8px;padding:8px 10px}
+.err{color:var(--bad);word-break:break-all}
+.switch{position:relative;width:44px;height:24px;flex:none}
+.switch input{opacity:0;width:0;height:0}
+.switch span{position:absolute;inset:0;background:var(--off);border-radius:99px;transition:.2s;cursor:pointer}
+.switch span:before{content:"";position:absolute;width:18px;height:18px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
+.switch input:checked+span{background:var(--ok)}
+.switch input:checked+span:before{transform:translateX(20px)}
+h2{font-size:15px;margin:22px 0 10px}
+.events{max-height:360px;overflow:auto}
+.ev{display:grid;grid-template-columns:110px minmax(0,220px) minmax(0,1fr);gap:10px;padding:5px 0;border-bottom:1px dashed var(--line);font-size:13px}.ev>span{min-width:0;overflow-wrap:anywhere}.ev .a{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ev.warn .t{color:var(--warn)}
+.mask{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:flex-start;justify-content:center;z-index:20;overflow:auto;padding:40px 12px}
+.modal{background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(640px,100%);padding:18px 20px}
+.modal h3{margin:0 0 12px}
+.modal .foot{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+.field{margin-top:10px}
+.field label{display:block;font-size:13px;color:var(--mute);margin-bottom:4px}
+.tabs{display:flex;gap:6px;padding:4px;background:var(--bg);border:1px solid var(--line);border-radius:10px;margin-bottom:8px}
+.tabs button{flex:1;border:0;background:transparent;color:var(--mute);padding:8px;border-radius:8px}
+.tabs button.on{background:var(--panel2);color:var(--acc)}
+.steps{display:flex;gap:6px;margin-bottom:12px}
+.steps span{flex:1;text-align:center;font-size:12px;padding:4px;border-radius:6px;background:var(--panel2);color:var(--mute)}
+.steps span.on{background:var(--acc);color:#fff}
+code,pre{font-family:ui-monospace,Consolas,monospace;font-size:12.5px}
+pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.kv{display:grid;grid-template-columns:110px 1fr auto;gap:8px;align-items:center;margin-top:8px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{padding:2px 8px;border-radius:6px;background:var(--panel2);border:1px solid var(--line);font-size:12px;cursor:pointer}
+.chip i{font-style:normal;color:var(--mute)}
+.finder{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+.finder input{max-width:460px}
+.src{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.src .sp{flex:1}
+.src .switch{transform:scale(.86);transform-origin:right center}
+.src.off b{color:var(--mute)}
+details.small summary{cursor:pointer;color:var(--mute)}
+details.small .chips{margin-top:6px}
+#toast{position:fixed;right:18px;bottom:18px;z-index:40;display:flex;flex-direction:column;gap:8px}
+#toast div{background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--acc);padding:10px 14px;border-radius:8px;max-width:420px;box-shadow:0 6px 24px rgba(0,0,0,.3)}
+#toast div.bad{border-left-color:var(--bad)}#toast div.ok{border-left-color:var(--ok)}
+.login{max-width:360px;margin:12vh auto;padding:0 16px}
+.spin{display:inline-block;width:14px;height:14px;border:2px solid var(--line);border-top-color:var(--acc);border-radius:50%;animation:sp 1s linear infinite;vertical-align:-2px}
+@keyframes sp{to{transform:rotate(360deg)}}
+@media (max-width:520px){.grid{grid-template-columns:1fr}.ev{grid-template-columns:90px 1fr}.ev .a{display:none}header{padding:10px}}
+</style>
+</head>
+<body>
+<div id="loginView" class="login" style="display:none">
+  <div class="card">
+    <h2 style="margin-top:0">ACP-Ant 控制面板</h2>
+    <p class="mute small">请输入管理员密码。第一次使用时，初始密码在服务器的 <code>panel-initial-password.txt</code> 里。</p>
+    <div class="field"><input id="pw" type="password" placeholder="管理员密码" autocomplete="current-password"></div>
+    <div class="field"><button class="primary" style="width:100%" id="loginBtn">登录</button></div>
+    <p id="loginErr" class="err small"></p>
+  </div>
+</div>
+
+<div id="appView" style="display:none">
+  <header>
+    <h1>ACP-Ant 控制面板</h1>
+    <span class="pill" id="srvPill"><span class="dot"></span><span>连接中</span></span>
+    <span class="sp"></span>
+    <button class="primary" data-top="add">＋ 添加账号</button>
+    <button data-top="quotaAll">刷新全部额度</button>
+    <button data-top="proxies">代理记录</button>
+    <button onclick="addStudioModal()">＋ 接入 AI Studio</button>
+    <button data-top="connect">接入信息</button>
+    <button data-top="test">在线测试</button>
+    <button data-top="settings">设置</button>
+    <button data-top="logout">退出</button>
+  </header>
+  <main>
+    <div id="banner"></div>
+    <div class="summary" id="summary"></div>
+    <div class="finder"><input id="accSearch" type="search" autocomplete="off" spellcheck="false" placeholder="搜索账号：名称、邮箱、代理、出口 IP 或状态（按 / 快速搜索，Esc 清空）"><span class="mute small" id="accCount"></span></div>
+    <div class="grid" id="accounts"></div>
+    <h2>最近事件</h2>
+    <div class="card events" id="events"></div>
+    <p class="mute small" style="margin-top:14px">每 10 秒自动刷新。添加账号后不自动读取额度，点「刷新额度」手动读取（不消耗额度）；定时巡检按设置执行。</p>
+    <p class="mute small">ACP-Ant · 开源项目</p>
+  </main>
+</div>
+
+<div class="mask" id="mask"><div class="modal" id="modal"></div></div>
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let DATA = null, TIMER = null, CONNECT = null;
+
+async function api(path, opt = {}) {
+  const r = await fetch("/panel/api" + path, {method: opt.method || (opt.body !== undefined ? "POST" : "GET"),
+    headers: {"Content-Type": "application/json", "X-ACP-Panel": "1"}, credentials: "same-origin",
+    body: opt.body !== undefined ? JSON.stringify(opt.body) : undefined});
+  if (r.status === 401 && path !== "/login") { showLogin(); throw new Error("请先登录"); }
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.detail || ("请求失败 HTTP " + r.status));
+  return d;
+}
+function toast(msg, kind = "") { const d = document.createElement("div"); d.className = kind; d.textContent = msg; $("#toast").appendChild(d); setTimeout(() => d.remove(), kind === "bad" ? 9000 : 5000); }
+function ago(ts) { if (!ts) return "从未"; const s = Math.max(0, Date.now() / 1000 - ts); if (s < 60) return "刚刚"; if (s < 3600) return Math.floor(s / 60) + " 分钟前"; if (s < 86400) return Math.floor(s / 3600) + " 小时前"; return Math.floor(s / 86400) + " 天前"; }
+function until(iso) { if (!iso) return ""; const s = (new Date(iso).getTime() - Date.now()) / 1000; if (s <= 0) return "已重置"; if (s < 3600) return Math.ceil(s / 60) + " 分钟后重置"; if (s < 86400) return Math.floor(s / 3600) + " 小时 " + Math.floor(s % 3600 / 60) + " 分后重置"; return Math.floor(s / 86400) + " 天 " + Math.floor(s % 86400 / 3600) + " 小时后重置"; }
+function num(n) { n = n || 0; return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n); }
+function clock(ts) { const d = new Date(ts * 1000); return (d.getMonth() + 1) + "-" + d.getDate() + " " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0") + ":" + String(d.getSeconds()).padStart(2, "0"); }
+const GROUP = {"Gemini Models": "Gemini 模型", "Claude and GPT models": "Claude / GPT 模型", "Gemini 4 Argon": "Gemini 4 Argon"};
+const WIN = {"weekly": "每周", "5h": "5 小时"};
+const KIND = {VERIFY: "需要 Google 验证", QUOTA: "额度用完", RATE_LIMIT: "被限流", UPSTREAM_LIMIT: "上游拒绝(429)", AUTH: "登录失效", BLOCKED: "审核拦截",
+  TIMEOUT: "超时", TRANSPORT: "进程断开", BAD_REQUEST: "请求有误", UNKNOWN_MODEL: "模型不存在", SERVER: "服务出错", CONFIG: "配置问题", NO_ACCOUNT: "没有可用账号"};
+function kindText(t) { return String(t || "").replace(/^([A-Z_]+):/, (m, k) => (KIND[k] || k) + "："); }
+
+function showLogin() { clearInterval(TIMER); $("#appView").style.display = "none"; $("#loginView").style.display = "block"; setTimeout(() => $("#pw").focus(), 50); }
+async function doLogin() {
+  $("#loginErr").textContent = "";
+  try { await api("/login", {body: {password: $("#pw").value}}); $("#pw").value = ""; start(); }
+  catch (e) { $("#loginErr").textContent = e.message; }
+}
+$("#loginBtn").onclick = doLogin;
+$("#pw").onkeydown = e => { if (e.key === "Enter") doLogin(); };
+
+async function start() {
+  $("#loginView").style.display = "none"; $("#appView").style.display = "block";
+  await refresh(); clearInterval(TIMER); TIMER = setInterval(refresh, 10000);
+}
+async function refresh() {
+  try {
+    DATA = await api("/overview");
+    const ev = await api("/events");
+    render(); renderEvents(ev.events);
+  } catch (e) { if (e.message !== "请先登录") $("#srvPill").innerHTML = '<span class="dot" style="background:var(--bad)"></span><span>连不上：' + esc(e.message) + "</span>"; }
+}
+
+function render() {
+  const s = DATA.server, t = DATA.today;
+  $("#srvPill").innerHTML = '<span class="dot ok"></span><span>运行中 · v' + esc(s.version) + " · 已运行 " + esc(ago(s.started).replace("前", "")) + "</span>";
+  $("#banner").innerHTML = (s.initial_password ? '<div class="banner">你还在用初始密码。建议点右上角「设置」改成自己的密码（改完服务器上的初始密码文件会自动删除）。</div>' : "");
+  $("#summary").innerHTML = [
+    ["Antigravity 账号", s.usable + " / " + s.accounts, "可用 / 总数"],
+    ["AI Studio 会话", DATA.studio && DATA.studio.configured ? (DATA.studio.ready || 0) + " / " + (DATA.studio.accounts || 0) : "未接入", DATA.studio && DATA.studio.error ? '<span class="err">' + esc(DATA.studio.error) + "</span>" : "就绪 / 总数 · 额度数字未提供"],
+    ["今日请求", t.ok + " / " + t.fail, "成功 / 失败"],
+    ["今日 Token", num(t.in) + " / " + num(t.out), "输入 / 输出（含思考）"],
+    ["正在处理 / 同时上限", s.inflight + " / " + s.usable * s.per_account,
+     "每个账号同时 " + s.per_account + " 个 · " + (s.waiting ? '<span class="err">排队 ' + s.waiting + " 个</span>" : "无排队")],
+  ].map(([a, b, c]) => '<div class="card"><div class="mute small">' + a + '</div><div class="big">' + esc(b) + '</div><div class="mute small">' + c + "</div></div>").join("");
+  renderAccounts();
+}
+
+// ---------- account search (kept across the 10-second refresh) and open model lists
+let QUERY = "";
+const OPEN = new Set();
+function hayOf(a) {
+  const s = a.studio || {};
+  return [a.name, a.email, a.proxy, a.egress_ip, a.country, a.status_text, a.enabled ? "" : "已关闭 关闭",
+          s.email, s.exit, s.disabled ? "ai studio 已关闭" : ""].join(" ").toLowerCase();
+}
+function studioHay(s) { return [s.email, s.label, s.account_id, s.exit, "仅 ai studio", s.disabled ? "已关闭 关闭" : ""].join(" ").toLowerCase(); }
+function matches(hay) { return QUERY.split(/\s+/).filter(Boolean).every(w => hay.includes(w)); }
+function renderAccounts() {
+  const accs = DATA.accounts || [], only = (DATA.studio && DATA.studio.unlinked) || [];
+  const shownA = accs.filter(a => matches(hayOf(a))), shownS = only.filter(s => matches(studioHay(s)));
+  const total = accs.length + only.length, shown = shownA.length + shownS.length;
+  $("#accCount").textContent = QUERY ? "找到 " + shown + " / " + total + " 个" : (total ? "共 " + total + " 个" : "");
+  $("#accounts").innerHTML = !total ? '<div class="card">还没有账号。点右上角「＋ 添加账号」，按提示填代理并登录 Google。</div>' :
+    !shown ? '<div class="card mute">没有匹配「' + esc(QUERY) + '」的账号。</div>' :
+    shownA.map(cardHtml).join("") + shownS.map(studioOnlyHtml).join("");
+  document.querySelectorAll("#accounts details[data-key]").forEach(d => { d.open = OPEN.has(d.dataset.key); });
+}
+$("#accSearch").addEventListener("input", e => { QUERY = e.target.value.trim().toLowerCase(); if (DATA) renderAccounts(); });
+$("#accSearch").addEventListener("keydown", e => { if (e.key === "Escape") { e.target.value = ""; QUERY = ""; if (DATA) renderAccounts(); } });
+document.addEventListener("keydown", e => {
+  if (e.key === "/" && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName) && $("#appView").style.display !== "none" && $("#mask").style.display !== "flex") {
+    e.preventDefault(); $("#accSearch").focus();
+  }
+});
+document.addEventListener("toggle", e => { const d = e.target; if (d.dataset && d.dataset.key) d.open ? OPEN.add(d.dataset.key) : OPEN.delete(d.dataset.key); }, true);
+
+function quotaHtml(a) {
+  if (a.quota_error) return '<div class="row err small">读取额度失败：' + esc(a.quota_error) + "</div>";
+  if (!a.quota) return '<div class="row mute small">尚未读取额度，点击「刷新额度」查看。</div>';
+  return a.quota.map(g => '<div class="qg"><b>' + esc(GROUP[g.group] || g.group) + "</b>" + g.buckets.map(b => {
+    const p = Math.max(0, Math.min(100, Math.round((b.remaining ?? 0) * 1000) / 10));
+    const cls = p > 50 ? "" : p > 20 ? "mid" : "low";
+    return '<div class="qb" title="' + esc(b.description) + '"><span class="mute">' + esc(WIN[b.window] || b.name || b.window) +
+      '</span><span class="bar"><i class="' + cls + '" style="width:' + p + '%"></i></span><span>' + p + "%</span></div>" +
+      '<div class="mute small" style="margin-left:66px">' + esc(until(b.reset)) + "</div>";
+  }).join("") + "</div>").join("");
+}
+
+function when(v) { if (!v) return "暂无"; const ts = typeof v === "number" ? v : Date.parse(v) / 1000; return Number.isFinite(ts) ? ago(ts) : "暂无"; }
+function studioState(s) {
+  if (s.disabled) return ["off", "已关闭（aistudio/ 模型不会用这个账号）"];
+  if (s.state === "login_required") return ["error", "需重新登录（已排队自动重建）"];
+  if (s.error) return ["warn", s.error];
+  if (!s.ready) return ["warn", s.stale ? "状态待刷新" : "未就绪"];
+  return s.last_generation_ok_at ? ["ok", "可用 · 最近真实调用成功"] : ["ok", "管理状态可用 · 尚无真实调用记录"];
+}
+function studioQuota(q) {
+  const u = q.used_today || {}, t = v => { const d = new Date(v); return isNaN(d) ? "" : (d.getMonth() + 1) + "-" + d.getDate() + " " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); };
+  const lim = (q.limits || []).map(l => '<div class="small"><span class="err">' + esc(l.model === "*" ? "全部模型" : l.model) + "：" + esc(l.kind) + (l.limit ? "（上限 " + l.limit + "）" : "") + "</span>，" + esc(t(l.until)) + " 恢复</div>").join("");
+  return '<div class="row small"><span class="mute">额度</span> 剩余 <b>未知</b>' + (q.plan && q.plan !== "未知" ? ' <span class="mute">· 档位 ' + esc(q.plan) + "</span>" : "") +
+    '<div class="small">今日已用（本网关记录）：请求 <b>' + (u.requests || 0) + "</b> 次（成功 " + (u.succeeded || 0) + "，被限额拒绝 " + (u.rate_limited || 0) + "）· Token " + num(u.total_tokens || 0) +
+    ' <span class="mute">· 太平洋时间 0 点重置（' + esc(t(q.resets_at)) + "）</span></div>" +
+    (lim || '<div class="small mute">没有模型处于限额冷却。</div>') +
+    '<div class="mute small">Google 不提供 AI Studio 的剩余额度；限额只在 Google 拒绝请求时才知道。不与 Antigravity 的百分比相加。</div></div>';
+}
+function studioBody(s) {
+  const [cls, text] = studioState(s), q = s.quota || {}, models = s.models || [];
+  return '<div class="row small"><span class="pill s-' + cls + '"><span class="dot"></span>' + esc(text) + "</span> " +
+    '<span class="mute">' + (s.exit ? "出口 " + esc(s.exit) : "出口：服务器本机网络") + "</span></div>" +
+    '<div class="row small"><span class="mute">会话同步</span> ' + esc(when(s.last_cookie_sync_at)) + ' <span class="mute">｜登录校验</span> ' + esc(when(s.last_identity_check_at)) +
+    ' <span class="mute">｜真实调用成功</span> ' + esc(when(s.last_generation_ok_at)) +
+    (s.last_generation_error_at ? ' <span class="mute">｜调用失败</span> <span class="err">' + esc(when(s.last_generation_error_at)) + "</span>" : "") +
+    (s.sync_pending ? ' · <span class="mute">等待自动同步</span>' : "") + (s.auto_repairs ? ' · <span class="mute">已自动重建 ' + s.auto_repairs + " 次</span>" : "") + "</div>" +
+    (q.service_state && q.service_state !== "RUNNING" ? '<div class="row small err">AI Studio 生成服务未运行（' + esc(q.service_state) + '），网关会在有可用账号后自动启动</div>' : "") +
+    studioQuota(q) +
+    '<details class="small" data-key="st:' + esc(s.email || s.account_id) + '"><summary>AI Studio 模型（' + models.length + "）· 点一下复制</summary><div class=\"chips\">" + models.map(m => '<span class="chip" onclick="copy(\'aistudio/' + esc(m) + '\')">aistudio/' + esc(m) + "</span>").join("") + "</div></details>";
+}
+let LV = null;
+function liveLoginModal(email) {
+  if (!studioReady()) return;
+  openModal('<h3>' + esc(email) + ' · 在服务器浏览器里登录 AI Studio</h3>' +
+    '<p class="small mute" style="margin:4px 0">先用鼠标点一下画面里的输入框，再直接打字；粘贴用 Ctrl+V。请登录 <b>' + esc(email) + '</b>，按提示完成验证和 Google Drive 授权，完成后自动关闭。登录的不是这个邮箱会被拒绝，原会话不变。 <button class="small" id="lvZoom">按原始大小显示</button></p>' +
+    '<div id="lvStage" style="position:relative;min-height:240px;background:#000;border-radius:8px;overflow:hidden;display:flex;align-items:center;justify-content:center">' +
+    '<canvas id="lvCanvas" style="cursor:default;outline:none;touch-action:none"></canvas><span id="lvWait" class="mute small" style="position:absolute">正在启动服务器浏览器（第一次要下载浏览器，可能需要一两分钟）…</span></div>' +
+    '<textarea id="lvSink" style="position:absolute;left:-9999px;width:1px;height:1px" autocomplete="off"></textarea>' +
+    '<p id="lvRes" class="small"></p><div class="foot"><button id="lvCancel">取消登录</button></div>');
+  $("#modal").dataset.sticky = "1";
+  $("#mask").classList.add("lv");
+  const st = {email, view: "", ws: null, meta: null, pending: null, done: false, poll: 0, actual: false};
+  const fit = () => { const m = st.meta, stage = $("#lvStage"); if (!m || !stage) return;
+    const k = st.actual ? 1 : Math.min(1, stage.clientWidth / m.width, stage.clientHeight / m.height);
+    canvas.style.width = Math.round(m.width * k) + "px"; canvas.style.height = Math.round(m.height * k) + "px"; };
+  window.addEventListener("resize", fit);
+  LV = st;
+  const canvas = $("#lvCanvas"), sink = $("#lvSink");
+  const res = t => { $("#lvRes").innerHTML = t; };
+  const finish = (msg, kind) => {
+    if (st.done) return; st.done = true; clearInterval(st.poll); try { st.ws && st.ws.close(); } catch (e) {}
+    LV = null; window.removeEventListener("resize", fit); closeModal(); toast(msg, kind); refresh();
+  };
+  const send = m => { if (st.ws && st.ws.readyState === 1 && st.meta) st.ws.send(JSON.stringify({...m, context: st.meta.context})); };
+  const point = e => { const r = canvas.getBoundingClientRect(), m = st.meta;
+    return {x: Math.min(Math.max((e.clientX - r.left) / r.width * m.width, 0), m.width - 1), y: Math.min(Math.max((e.clientY - r.top) / r.height * m.height, 0), m.height - 1)}; };
+  canvas.onpointerdown = e => { if (!st.meta) return; e.preventDefault(); sink.focus({preventScroll: true}); canvas.setPointerCapture(e.pointerId); send({type: "pointer", action: "move", ...point(e)}); send({type: "pointer", action: "down", ...point(e), button: e.button}); };
+  canvas.onpointermove = e => { if (st.meta) send({type: "pointer", action: "move", ...point(e)}); };
+  canvas.onpointerup = e => { if (st.meta) send({type: "pointer", action: "up", ...point(e), button: e.button}); sink.focus({preventScroll: true}); };
+  canvas.onmousedown = e => e.preventDefault();
+  canvas.onwheel = e => { if (!st.meta) return; e.preventDefault(); const u = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? st.meta.height : 1; send({type: "wheel", ...point(e), dx: e.deltaX * u, dy: e.deltaY * u}); };
+  const keyDown = e => { if (e.isComposing || ["Process", "Unidentified", "Dead"].includes(e.key)) return; if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") return; e.preventDefault(); send({type: "key", action: "down", key: e.key}); };
+  const keyUp = e => { if (e.isComposing) return; e.preventDefault(); send({type: "key", action: "up", key: e.key}); };
+  sink.onkeydown = keyDown; sink.onkeyup = keyUp; canvas.setAttribute("tabindex", "-1"); canvas.onkeydown = keyDown; canvas.onkeyup = keyUp;
+  $("#lvZoom").onclick = () => { st.actual = !st.actual; $("#lvStage").classList.toggle("actual", st.actual); $("#lvZoom").textContent = st.actual ? "适应窗口" : "按原始大小显示"; fit(); };
+  sink.onpaste = e => { e.preventDefault(); send({type: "key", action: "up", key: "Control"}); const t = e.clipboardData.getData("text/plain"); if (t) send({type: "text", text: t}); };
+  sink.addEventListener("compositionend", e => { if (e.data) send({type: "text", text: e.data}); sink.value = ""; });
+  sink.addEventListener("input", e => { if (!e.isComposing && e.inputType === "insertText" && e.data) send({type: "text", text: e.data}); sink.value = ""; });
+  $("#lvCancel").onclick = async () => { if (st.view) await api("/studio/login/" + st.view, {method: "DELETE"}).catch(() => {}); finish("已取消登录，原会话不变", ""); };
+  const connect = () => {
+    const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/panel/api/studio/login-view/" + st.view);
+    ws.binaryType = "blob"; st.ws = ws;
+    ws.onmessage = async ev => {
+      if (typeof ev.data === "string") { const m = JSON.parse(ev.data);
+        if (m.type === "status") res('<span class="mute">状态：' + esc({starting: "启动中", waiting: "等待登录", saving: "正在保存登录"}[m.status] || m.status) + "</span>");
+        else if (m.type === "dialog") { if (m.dialog) { const ok = confirm(m.dialog.message || "页面对话框"); st.ws.send(JSON.stringify({type: "dialog", accept: ok, text: m.dialog.value || ""})); } }
+        else if (m.type === "frame") st.pending = m;
+        return; }
+      const meta = st.pending, bmp = await createImageBitmap(ev.data);
+      if (canvas.width !== bmp.width) canvas.width = bmp.width; if (canvas.height !== bmp.height) canvas.height = bmp.height;
+      canvas.getContext("2d").drawImage(bmp, 0, 0); bmp.close(); st.meta = meta;
+      fit(); $("#lvWait").style.display = "none";
+    };
+    ws.onclose = () => { if (!st.done) setTimeout(() => { if (!st.done) connect(); }, 1500); };
+  };
+  api("/studio/login", {body: {email}}).then(r => {
+    st.view = r.view; connect();
+    $("#lvWait").textContent = r.same_exit_as ? "正在启动服务器浏览器（出口与 Antigravity 账号 " + r.same_exit_as + " 相同：" + r.exit_ip + " " + r.country + "）…" : "正在启动服务器浏览器（这个邮箱没有 Antigravity 账号，用 AI Studio 原来的出口）…";
+    st.poll = setInterval(async () => {
+      try { const p = await api("/studio/login/" + st.view);
+        if (p.state === "done") finish(email + " 已在服务器浏览器登录 AI Studio", "ok");
+        else if (p.state === "failed" || p.state === "cancelled") { st.done = true; clearInterval(st.poll); try { st.ws.close(); } catch (e) {} LV = null; res('<span class="err">' + esc(p.error || "登录没有完成") + "</span>"); $("#lvCancel").textContent = "关闭"; $("#lvCancel").onclick = () => { closeModal(); refresh(); }; }
+      } catch (e) {}
+    }, 3000);
+  }).catch(e => { $("#lvWait").textContent = "服务器浏览器没有打开：" + e.message; res('<span class="err">' + esc(e.message) + "</span>"); $("#lvCancel").textContent = "关闭"; $("#lvCancel").onclick = () => { closeModal(); }; });
+}
+function studioReady() {
+  if (DATA && DATA.studio && DATA.studio.configured) return true;
+  openModal('<h3>这台网关还没有启用 AI Studio</h3><p>AI Studio 第二路是可选功能，需要先在服务器上装一次（需要 Docker，会启动一个专用的 AIStudio2API 容器）：</p>' +
+    '<pre>sudo ' + esc((DATA && DATA.server && DATA.server.root) || "/opt/acp-ant") + '/aistudio.sh setup</pre>' +
+    '<p class="small mute">装好后刷新面板，再点「＋ 接入 AI Studio」在服务器浏览器里登录。不装也不影响 Antigravity。详见 README「AI Studio 第二路」。</p>' +
+    (DATA && DATA.studio && DATA.studio.error ? '<p class="small err">' + esc(DATA.studio.error) + "</p>" : "") +
+    '<div class="foot"><button class="primary" onclick="closeModal()">知道了</button></div>');
+  return false;
+}
+function addStudioModal() {
+  if (!studioReady()) return;
+  openModal('<h3>接入 AI Studio 账号</h3><div class="field"><label>Google 邮箱（登录时会核对，必须是这个邮箱）</label><input id="asEmail" placeholder="name@gmail.com" autocomplete="off"></div>' +
+    '<p class="small mute">接着会在服务器上打开一个浏览器，你在面板里登录这个 Google 账号。这个邮箱已有 Antigravity 账号时，AI Studio 自动走同一个代理出口。</p>' +
+    '<p id="asRes" class="small"></p><div class="foot"><button onclick="closeModal()">取消</button><button class="primary" id="asGo">在服务器浏览器里登录</button></div>');
+  $("#asGo").onclick = () => { const e = $("#asEmail").value.trim().toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e)) { $("#asRes").innerHTML = '<span class="err">请填写正确的邮箱</span>'; return; }
+    liveLoginModal(e); };
+}
+function studioModal(email) {
+  if (!studioReady()) return;
+  openModal("<h3>" + (email ? esc(email) + " 接入 / 重新登录 AI Studio" : "接入 AI Studio 会话") + "</h3>" +
+    (email ? '<div class="banner" style="margin-bottom:10px"><b>推荐：</b>在服务器浏览器里登录一次，会话不绑定你的电脑，电脑关了也能用。<br><button class="primary" style="margin-top:6px" onclick="liveLoginModal(\'' + esc(email) + '\')">在服务器浏览器里登录</button></div><p class="small mute">或者粘贴 Cookie（Windows 版 Chrome 导出的会话绑定在那台电脑上，没有浏览器助手持续推送时约 2 小时失效）：</p>' : "") +
+    '<ol class="small"><li>在已经登录' + (email ? " <b>" + esc(email) + "</b> " : "这个 Google 账号") + '、并且能正常打开 gemini.google.com 的浏览器里，用 Cookie 导出扩展（例如 Cookie-Editor）把 <b>google.com</b> 的全部 Cookie 导出为 JSON。</li>' +
+    "<li>整段粘贴到下面，点「验证并接入」。网关会向 Google 确认这份 Cookie 登录的是哪个邮箱" + (email ? "，不是 " + esc(email) + " 就拒绝" : "") + "，然后建立或更新它的 AI Studio 会话。</li></ol>" +
+    '<div class="field"><textarea id="stCk" spellcheck="false" autocomplete="off" style="min-height:140px" placeholder="粘贴 Cookie JSON（或 name=value; name=value 一行）"></textarea></div>' +
+    '<p class="small mute">Cookie 只用于这一次接入，不显示、不写日志。' + (email ? "" : "新账号接入后，可在它的卡片上点「重新登录」改用服务器浏览器登录，长期有效。") + '</p>' +
+    '<p id="stCkRes" class="small"></p><div class="foot"><button onclick="closeModal()">取消</button><button class="primary" id="stCkGo">验证并接入</button></div>');
+  $("#stCkGo").onclick = async e => {
+    const raw = $("#stCk").value.trim();
+    if (!raw) { $("#stCkRes").innerHTML = '<span class="err">请先粘贴 Cookie</span>'; return; }
+    let cookies = raw;
+    if (raw[0] === "[" || raw[0] === "{") { try { cookies = JSON.parse(raw); } catch (err) { $("#stCkRes").innerHTML = '<span class="err">JSON 不完整，请重新复制整段导出内容</span>'; return; } }
+    $("#stCkRes").innerHTML = '<span class="mute">正在向 Google 验证并建立会话，通常 20–40 秒…</span>';
+    try {
+      const r = await busy(e.target, () => api("/studio/bind", {body: {email, cookies}}));
+      $("#stCk").value = "";
+      toast(r.email + (r.ready ? " 的 AI Studio 会话已就绪" : " 已接入，状态：" + (r.state || "待刷新")), r.ready ? "ok" : "");
+      closeModal(); refresh();
+    } catch (err) { $("#stCkRes").innerHTML = '<span class="err">' + esc(err.message) + "</span>"; }
+  };
+}
+function studioBtn(email, label) { return ' <button class="small" onclick="studioModal(\'' + esc(email || "") + '\')">' + label + "</button>"; }
+function studioDelBtn(s) {
+  return s ? ' <button class="small danger" data-act="studio-delete" data-email="' + esc(s.email || s.account_id) + '">删除</button>' : "";
+}
+function studioDeleteModal(email) {
+  openModal('<h3>删除 AI Studio 会话 ' + esc(email) + '</h3><p>会删除服务器上这个账号的 AI Studio 登录状态，<b>不能恢复</b>，以后要用得重新登录。同一邮箱的 Antigravity 登录不受影响。只是暂时不想用的话，关掉 AI Studio 一栏的开关就行。</p>' +
+    '<div class="field"><label>确认删除请输入邮箱 <b>' + esc(email) + '</b></label><input id="sdIn" autocomplete="off"></div>' +
+    '<div class="foot"><button onclick="closeModal()">取消</button><button class="primary" id="sdGo" style="background:var(--bad);border-color:var(--bad)">删除</button></div>');
+  $("#sdGo").onclick = async e => {
+    if ($("#sdIn").value.trim().toLowerCase() !== email.toLowerCase()) return toast("邮箱不对", "bad");
+    try { await busy(e.target, () => api("/studio/" + encodeURIComponent(email), {method: "DELETE"})); toast(email + " 的 AI Studio 会话已删除", "ok"); closeModal(); refresh(); }
+    catch (err) { toast(err.message, "bad"); }
+  };
+}
+function studioSwitch(s) {
+  return s ? '<span class="sp"></span>' + switchHtml("studio-toggle", 'data-email="' + esc(s.email || s.account_id) + '"', !s.disabled, "AI Studio") : "";
+}
+function studioHtml(a) {
+  const head = '<div class="row small src' + (a.studio && a.studio.disabled ? " off" : "") + '"><b>AI Studio</b> <span class="mute">第二路 · AIStudio2API</span>' +
+    (DATA.studio && DATA.studio.configured && a.email ? studioBtn(a.email, a.studio ? "重新登录" : "接入") : "") + studioDelBtn(a.studio) + studioSwitch(a.studio) + "</div>";
+  if (!DATA.studio || !DATA.studio.configured) return head + '<div class="row mute small">这台网关还没有接入 AI Studio 通道' + (DATA.studio && DATA.studio.error ? "：" + esc(DATA.studio.error) : "") + "。</div>";
+  if (DATA.studio.error) return head + '<div class="row err small">' + esc(DATA.studio.error) + "</div>";
+  if (a.studio) return head + studioBody(a.studio);
+  if (a.studio_link === "ambiguous") return head + '<div class="row err small">有多个 AI Studio 会话使用这个邮箱（' + esc((a.studio_candidates || []).join("、")) + "），需要在服务器配置里指定一个，不会自动猜。</div>";
+  if (a.studio_link === "unknown_email") return head + '<div class="row mute small">这个账号的真实 Google 邮箱还没有读到，无法关联 AI Studio。</div>';
+  return head + '<div class="row mute small">未关联：没有邮箱为 ' + esc(a.email) + " 的 AI Studio 会话。</div>";
+}
+function studioOnlyHtml(s) {
+  return '<div class="card acc' + (s.disabled ? " off" : "") + '"><div class="top"><h3>' + esc(s.email || s.label || s.account_id) + '</h3><span class="pill"><span class="dot"></span>仅 AI Studio</span></div>' +
+    '<div class="row small src"><b>Antigravity</b> <span class="mute">原有一路</span></div><div class="row mute small">未关联：这个邮箱没有 Antigravity 登录，只能调用 aistudio/ 模型。 <button class="small" onclick="addModal(\'' + esc(s.email || "") + '\')">添加 Antigravity 登录</button></div>' +
+    '<div class="row small src' + (s.disabled ? " off" : "") + '"><b>AI Studio</b> <span class="mute">第二路 · AIStudio2API</span>' + studioBtn(s.email, "重新登录") + studioDelBtn(s) + studioSwitch(s) + "</div>" + studioBody(s) + "</div>";
+}
+
+function switchHtml(act, attrs, on, what) {
+  return '<label class="switch" title="' + what + (on ? " 已开启：会被调用（点一下关闭）" : " 已关闭：不会被调用（点一下开启）") + '"><input type="checkbox" data-act="' + act + '" ' + attrs +
+    (on ? " checked" : "") + ' aria-label="' + what + ' 开关"><span></span></label>';
+}
+function agModelsHtml(a) {
+  const n = esc(a.name), ms = a.models || [];
+  const btn = '<button class="small" data-act="models" data-name="' + n + '">' + (ms.length ? "重新读取" : "读取模型列表") + "</button>";
+  if (!ms.length) return '<div class="row small"><span class="mute">模型</span> 还没读到这个账号支持哪些模型 ' + btn + ' <span class="mute">（开一个空会话读取，不消耗额度）</span></div>';
+  return '<details class="small row" data-key="ag:' + n + '"><summary>Antigravity 模型（' + ms.length + "）· 点一下复制</summary><div class=\"chips\">" +
+    ms.map(m => '<span class="chip" title="' + esc(m.levels && m.levels.length ? "思考档位：" + m.levels.join(" / ") + "（模型名后加 -档位 选择）" : m.id) + '" onclick="copy(\'' + esc(m.id) + '\')">' + esc(m.id) +
+      (m.levels && m.levels.length ? " <i>" + esc(m.levels.join("/")) + "</i>" : "") + "</span>").join("") + "</div><div class=\"row\">" + btn + "</div></details>";
+}
+function cardHtml(a) {
+  const n = esc(a.name);
+  const cool = a.cooldown_s ? "（还剩 " + Math.ceil(a.cooldown_s / 60) + " 分钟）" : "";
+  const studioOn = !!(a.studio && !a.studio.disabled);
+  return '<div class="card acc s-' + a.status + (a.enabled || studioOn ? "" : " off") + '">' +
+    '<div class="top"><h3>' + n + (a.email && a.email !== a.name.toLowerCase() ? ' <span class="mute small">' + esc(a.email) + "</span>" : "") + "</h3></div>" +
+    '<div class="row small src' + (a.enabled ? "" : " off") + '"><b>Antigravity</b> <span class="mute">原有一路</span> <span class="pill s-' + a.status + '"><span class="dot"></span>' + esc(a.status_text + cool) + "</span>" +
+    '<span class="sp"></span>' + switchHtml("toggle", "data-name=\"" + n + "\"", a.enabled, "Antigravity") + "</div>" +
+    '<div class="row small"><span class="mute">代理</span> ' + (a.proxy ? esc(a.proxy) : '<span class="mute">无</span>') +
+    (a.egress_ip ? ' · <span class="mute">出口</span> ' + esc(a.egress_ip) + (a.country ? " " + esc(a.country) : "") : "") + "</div>" +
+    (a.verify_url ? '<div class="verify small">Google 要求验证这个账号：<a href="' + esc(a.verify_url) + '" target="_blank" rel="noopener">打开验证页面</a>（浏览器要登录的是这个账号用的 Google 账号），验证完点「检测」。</div>' : "") +
+    '<div class="row small"><span class="mute">额度</span> <span class="mute">' + (a.quota_at ? "· " + esc(ago(a.quota_at)) + "读取" : "") + "</span>" + quotaHtml(a) + "</div>" +
+    '<div class="row small"><span class="mute">今日</span> 成功 ' + a.today.ok + " · 失败 " + a.today.fail + " · Token " + num(a.today.in) + " / " + num(a.today.out) +
+    ' <span class="mute">｜近 7 天</span> ' + a.week.ok + " / " + a.week.fail + "</div>" +
+    '<div class="row small"><span class="mute">正在处理</span> ' + a.inflight + " / " + DATA.server.per_account + ' <span class="mute">｜上次检测</span> ' + esc(ago(a.last_check_at)) +
+    (a.last_check_msg ? "：" + (a.last_check_ok ? "" : '<span class="err">') + esc(a.last_check_msg) + (a.last_check_ok ? "" : "</span>") : "") + "</div>" +
+    (a.last_error ? '<div class="row small"><span class="mute">最近错误（' + esc(ago(a.last_error_at)) + '）</span> <span class="err">' + esc(kindText(a.last_error)).slice(0, 220) + "</span></div>" : "") +
+    agModelsHtml(a) +
+    studioHtml(a) +
+    '<div class="acts">' +
+    '<button data-act="check" data-name="' + n + '">检测</button>' +
+    '<button data-act="quota" data-name="' + n + '">刷新额度</button>' +
+    '<button data-act="login" data-name="' + n + '">重新登录</button>' +
+    '<button data-act="proxy" data-name="' + n + '">换代理</button>' +
+    '<button data-act="reset" data-name="' + n + '">清除冷却</button>' +
+    '<button data-act="delete" data-name="' + n + '" class="danger">删除</button></div></div>';
+}
+
+function renderEvents(list) {
+  $("#events").innerHTML = list.length ? list.map(e => '<div class="ev ' + esc(e.level) + '"><span class="mute">' + clock(e.t) + '</span><span class="a" title="' + esc(e.account || "系统") + '">' + esc(e.account || "系统") +
+    '</span><span class="t">' + esc(kindText(e.text)) + "</span></div>").join("") : '<span class="mute">暂无</span>';
+}
+
+// ---------- modal
+function openModal(html) { $("#modal").innerHTML = html; $("#mask").style.display = "flex"; }
+function closeModal() { $("#mask").classList.remove("lv"); $("#mask").style.display = "none"; $("#modal").innerHTML = ""; delete $("#modal").dataset.sticky; }
+$("#mask").addEventListener("mousedown", e => { if (e.target.id === "mask" && !$("#modal").dataset.sticky) closeModal(); });
+async function busy(btn, fn) { const t = btn.innerHTML; btn.disabled = true; btn.innerHTML = '<span class="spin"></span> ' + t; try { return await fn(); } finally { btn.disabled = false; btn.innerHTML = t; } }
+function copy(text) { navigator.clipboard.writeText(text).then(() => toast("已复制", "ok"), () => toast("复制失败，请手动选中复制", "bad")); }
+
+// ---------- account actions
+document.addEventListener("change", async e => {
+  const el = e.target;
+  if (el.dataset.act === "toggle") {
+    try { await api("/accounts/" + el.dataset.name + "/enabled", {body: {enabled: el.checked}}); toast(el.dataset.name + " 的 Antigravity" + (el.checked ? " 已开启，会被调用" : " 已关闭，不会再被调用（AI Studio 不受影响）"), "ok"); refresh(); }
+    catch (err) { el.checked = !el.checked; toast(err.message, "bad"); }
+  } else if (el.dataset.act === "studio-toggle") {
+    el.disabled = true;
+    try { await api("/studio/" + encodeURIComponent(el.dataset.email) + "/enabled", {body: {enabled: el.checked}}); toast(el.dataset.email + " 的 AI Studio" + (el.checked ? " 已开启，aistudio/ 模型会用它" : " 已关闭，aistudio/ 模型不再用它（Antigravity 不受影响）"), "ok"); refresh(); }
+    catch (err) { el.checked = !el.checked; toast(err.message, "bad"); }
+    finally { el.disabled = false; }
+  }
+});
+document.addEventListener("click", async e => {
+  const b = e.target.closest("button"); if (!b) return;
+  if (b.dataset.top) return topAction(b.dataset.top, b);
+  const act = b.dataset.act, name = b.dataset.name; if (!act) return;
+  try {
+    if (act === "check") { const r = await busy(b, () => api("/accounts/" + name + "/check", {body: {}})); if (r.ok) toast(name + "：" + r.message, "ok"); else if (r.verify_url) verifyModal(name, r.verify_url); else toast(name + "：" + r.message, "bad"); refresh(); }
+    if (act === "quota") { await busy(b, () => api("/accounts/" + name + "/quota", {body: {}})); toast(name + " 额度已刷新", "ok"); refresh(); }
+    if (act === "reset") { await busy(b, () => api("/accounts/" + name + "/reset", {body: {}})); toast(name + " 已清除冷却和错误标记", "ok"); refresh(); }
+    if (act === "models") { const r = await busy(b, () => api("/accounts/" + name + "/models", {body: {}})); OPEN.add("ag:" + name); toast(name + " 支持 " + r.models.length + " 个 Antigravity 模型", "ok"); refresh(); }
+    if (act === "login") loginModal(name, false);
+    if (act === "proxy") proxyModal(name);
+    if (act === "delete") deleteModal(name);
+    if (act === "studio-delete") studioDeleteModal(b.dataset.email);
+  } catch (err) { toast(err.message, "bad"); }
+});
+
+function verifyModal(name, url) {
+  openModal('<h3>' + esc(name) + ' 需要 Google 验证</h3><p>Google 要求这个账号先验证身份，暂时不能用（网关会自动用别的账号顶上）。</p><ol>' +
+    '<li>点下面的按钮，在浏览器里打开验证页面（浏览器里登录的必须是 <b>' + esc(name) + '</b> 用的那个 Google 账号）。</li><li>按页面提示完成验证，一般是手机号收短信验证码。</li><li>验证完回到这里，点账号卡片上的「检测」。</li></ol>' +
+    '<p><a href="' + esc(url) + '" target="_blank" rel="noopener"><button class="primary">打开验证页面</button></a></p><div class="foot"><button onclick="closeModal()">关闭</button></div>');
+}
+
+function proxyModal(name) {
+  openModal('<h3>' + esc(name) + ' 换代理</h3><div class="field"><label>新的代理地址（例如 socks5://用户名:密码@1.2.3.4:1080）</label><input id="pxIn" type="password" autocomplete="off"></div>' +
+    '<label class="small mute"><input type="checkbox" style="width:auto" onchange="pxIn.type=this.checked?\'text\':\'password\'"> 显示</label><p class="small mute">保存前会先测这个代理的出口 IP。保存后这个账号会用新代理重新连接。</p>' +
+    '<p id="pxRes" class="small"></p><div class="field"><label>已经用过的代理（不要重复用）</label><div id="pxUsed"><span class="spin"></span></div></div>' +
+    '<div class="foot"><button onclick="closeModal()">取消</button><button class="primary" id="pxSave">测试并保存</button></div>');
+  proxyTable(true).then(h => { if ($("#pxUsed")) $("#pxUsed").innerHTML = h; });
+  $("#pxSave").onclick = async e => {
+    try { const r = await busy(e.target, () => api("/accounts/" + name + "/proxy", {body: {proxy: $("#pxIn").value.trim()}}));
+      toast(name + " 已换代理，出口 " + r.egress_ip + " " + (r.country || ""), "ok");
+      if (r.same_ip_as.length) toast("提醒：这个代理 / 出口 IP 以前被 " + r.same_ip_as.join("、") + " 用过", "bad");
+      closeModal(); refresh(); }
+    catch (err) { $("#pxRes").innerHTML = '<span class="err">' + esc(err.message) + "</span>"; }
+  };
+}
+
+function deleteModal(name) {
+  openModal('<h3>删除账号 ' + esc(name) + '</h3><p>会删除这个账号在服务器上的目录，包括 Google 登录凭据和代理设置，<b>不能恢复</b>。只是暂时不想用的话，用卡片右上角的开关关掉就行。</p>' +
+    '<div class="field"><label>确认删除请输入账号名 <b>' + esc(name) + '</b></label><input id="delIn" autocomplete="off"></div><div class="foot"><button onclick="closeModal()">取消</button><button class="primary" id="delGo" style="background:var(--bad);border-color:var(--bad)">删除</button></div>');
+  $("#delGo").onclick = async e => {
+    if ($("#delIn").value.trim() !== name) return toast("账号名不对", "bad");
+    try { await busy(e.target, () => api("/accounts/" + name, {method: "DELETE"})); toast(name + " 已删除", "ok"); closeModal(); refresh(); } catch (err) { toast(err.message, "bad"); }
+  };
+}
+
+// ---------- add account / login wizard
+function nextName() { const used = new Set((DATA?.accounts || []).map(a => a.name)); for (let i = 1; i < 200; i++) if (!used.has("g" + i)) return "g" + i; return "g" + Date.now(); }
+function steps(i) { return '<div class="steps">' + ["1 账号信息", "2 登录 Google", "3 完成"].map((s, k) => '<span class="' + (k === i ? "on" : "") + '">' + s + "</span>").join("") + "</div>"; }
+
+function addModal(prefill) {
+  $("#modal").dataset.sticky = "1";
+  let mode = "token";
+  openModal('<h3>添加新账号</h3>' +
+    '<div class="tabs"><button data-m="token" class="on">Refresh Token（不用打开登录页）</button><button data-m="oauth">OAuth 授权（打开 Google 登录页）</button></div>' +
+    '<div class="field"><label>账号名字（可以直接用 Google 邮箱，也可以随便起，例如 g4）</label><input id="anName" value="' + esc(typeof prefill === "string" && prefill ? prefill : nextName()) + '"></div>' +
+    '<div id="anTok" style="display:none"><div class="field"><label>Refresh Token</label><textarea id="rtVal" spellcheck="false" autocomplete="off" placeholder="在此处粘贴您的 Refresh Token\n\n支持格式：\n1. 单个 Token（1//...）\n2. JSON（含 refresh_token 字段，如导出的 {email, refresh_token}）\n3. 任意包含 Token 的文本（自动提取）"></textarea></div>' +
+    '<p class="small mute">只能用 Antigravity 登录得到的 refresh_token；Gemini CLI 等其它程序的不能用。写进这个账号的登录文件（权限 600），不记日志。</p></div>' +
+    '<div class="field"><label>代理（可选，例如 socks5://用户名:密码@1.2.3.4:1080；留空 = 用服务器本机网络）</label><input id="anProxy" type="password" autocomplete="off"></div>' +
+    '<label class="small mute"><input type="checkbox" style="width:auto" onchange="anProxy.type=this.checked?\'text\':\'password\'"> 显示</label>' +
+    '<p class="small mute">每个账号最好用不同出口 IP 的代理，避免多个账号被 Google 关联；不想用代理可以留空。</p>' +
+    '<p id="anRes" class="small"></p><details><summary class="small">已经用过的代理</summary><div id="anUsed"><span class="spin"></span></div></details>' +
+    '<div class="foot"><button onclick="cancelAdd()">取消</button><button class="primary" id="anNext">继续</button></div>');
+  proxyTable(true).then(h => { if ($("#anUsed")) $("#anUsed").innerHTML = h; });
+  const setMode = m => { mode = m; $("#anTok").style.display = m === "token" ? "block" : "none";
+    document.querySelectorAll(".tabs button").forEach(x => x.classList.toggle("on", x.dataset.m === m));
+    $("#anNext").textContent = m === "token" ? "确认添加" : "继续授权"; };
+  document.querySelectorAll(".tabs button").forEach(x => x.onclick = () => setMode(x.dataset.m));
+  setMode("token");
+  const auto = $("#anName").value;
+  $("#rtVal").oninput = () => { const m = $("#rtVal").value.match(/"email"\s*:\s*"([^"\s]+@[^"\s]+)"/); if (m && $("#anName").value === auto) $("#anName").value = m[1]; };
+  $("#anNext").onclick = async e => {
+    const name = $("#anName").value.trim(), proxy = $("#anProxy").value.trim();
+    try {
+      const r = await busy(e.target, async () => {
+        const c = await api("/accounts", {body: {name, proxy}});
+        if (mode === "token") {
+          try { c.login = await api("/accounts/" + name + "/login/token", {body: {refresh_token: $("#rtVal").value}}); }
+          catch (err) { api("/accounts/" + name, {method: "DELETE"}).catch(() => {}); throw err; }
+        }
+        return c; });
+      let msg = r.egress_ip ? "代理可用，出口 IP " + r.egress_ip + " " + (r.country || "") : "已创建";
+      if (r.same_ip_as.length) msg += "（提醒：这个代理 / 出口 IP 以前被 " + r.same_ip_as.join("、") + " 用过）";
+      if (r.login) { msg = name + " 登录成功" + (r.login.email ? "（" + r.login.email + "）" : "");
+        if (r.login.same_email_as.length) msg += "；提醒：账号 " + r.login.same_email_as.join("、") + " 登录的也是这个 Google 账号"; }
+      toast(msg, (r.same_ip_as.length || (r.login && r.login.same_email_as.length)) ? "bad" : "ok"); refresh();
+      if (mode === "token") checkStep(name); else loginModal(name, true);
+    } catch (err) { $("#anRes").innerHTML = '<span class="err">' + esc(err.message) + "</span>"; }
+  };
+}
+window.cancelAdd = () => { delete $("#modal").dataset.sticky; closeModal(); };
+
+function loginModal(name, wizard) {
+  $("#modal").dataset.sticky = "1";
+  openModal('<h3>' + (wizard ? "添加账号 " : "重新登录 ") + esc(name) + '</h3>' +
+    '<div class="tabs"><button data-m="token" class="on">Refresh Token（不用打开登录页）</button><button data-m="oauth">OAuth 授权（打开 Google 登录页）</button></div>' +
+    '<div id="lgOauth" style="display:none"><ol class="small"><li>点「开始登录」，再点出现的按钮在浏览器里打开 Google 页面，选这个账号要用的 Google 账号，同意授权。</li>' +
+    '<li>授权后浏览器会跳到一个<b>打不开的网址</b>（以 localhost 开头），或者页面上显示一串<b>授权码</b>。</li><li>把地址栏里的<b>整串网址</b>（或授权码）粘贴到下面的框里，点「完成登录」。</li></ol>' +
+    '<div id="lgArea"><button class="primary" id="lgStart">开始登录</button></div><p id="lgRes" class="small"></p></div>' +
+    '<div id="lgTok"><div class="field"><label>Refresh Token</label><textarea id="rtVal" spellcheck="false" autocomplete="off" placeholder="在此处粘贴您的 Refresh Token（单个 1//... 或含 refresh_token 的 JSON）"></textarea></div>' +
+    '<p class="small mute">只能用 Antigravity 登录得到的 refresh_token。不能用时原来的登录不变。</p><p><button class="primary" id="rtGo">确认登录</button></p><p id="rtRes" class="small"></p></div>' +
+    '<div class="foot"><button id="lgCancel">' + (wizard ? "以后再登录" : "取消") + "</button></div>");
+  document.querySelectorAll(".tabs button").forEach(x => x.onclick = () => {
+    document.querySelectorAll(".tabs button").forEach(y => y.classList.toggle("on", y === x));
+    $("#lgOauth").style.display = x.dataset.m === "oauth" ? "block" : "none"; $("#lgTok").style.display = x.dataset.m === "token" ? "block" : "none"; });
+  $("#rtGo").onclick = async e => {
+    try { const r = await busy(e.target, () => api("/accounts/" + name + "/login/token", {body: {refresh_token: $("#rtVal").value}}));
+      $("#rtVal").value = "";
+      let msg = name + " 登录成功" + (r.email ? "（" + r.email + "）" : "");
+      if (r.same_email_as.length) msg += "；提醒：账号 " + r.same_email_as.join("、") + " 登录的也是这个 Google 账号";
+      toast(msg, r.same_email_as.length ? "bad" : "ok");
+      if (wizard) checkStep(name); else { delete $("#modal").dataset.sticky; closeModal(); refresh(); } }
+    catch (err) { $("#rtRes").innerHTML = '<span class="err">' + esc(err.message) + "</span>"; }
+  };
+  $("#lgCancel").onclick = async () => { api("/accounts/" + name + "/login/cancel", {body: {}}).catch(() => {}); delete $("#modal").dataset.sticky; closeModal(); refresh(); };
+  $("#lgStart").onclick = async e => {
+    try { const r = await busy(e.target, () => api("/accounts/" + name + "/login/start", {body: {}}));
+      $("#lgArea").innerHTML = '<p><a href="' + esc(r.url) + '" target="_blank" rel="noopener"><button class="primary">① 打开 Google 登录页面</button></a></p>' +
+        '<div class="field"><label>② 粘贴授权码，或者浏览器地址栏里的整串网址</label><textarea id="lgCode" placeholder="http://localhost:.../?code=...  或  4/0A..."></textarea></div>' +
+        '<p><button class="primary" id="lgFinish">③ 完成登录</button></p><p class="small mute">登录页面 15 分钟内有效。授权码只在这里用一次，不会被保存。</p>';
+      $("#lgFinish").onclick = async ev => {
+        try { await busy(ev.target, () => api("/accounts/" + name + "/login/finish", {body: {code: $("#lgCode").value}}));
+          toast(name + " 登录成功", "ok"); if (wizard) checkStep(name); else { delete $("#modal").dataset.sticky; closeModal(); refresh(); } }
+        catch (err) { $("#lgRes").innerHTML = '<span class="err">' + esc(err.message) + "</span>"; }
+      };
+    } catch (err) { $("#lgRes").innerHTML = '<span class="err">' + esc(err.message) + "</span>"; }
+  };
+}
+
+function checkStep(name) {
+  openModal('<h3>添加账号 ' + esc(name) + '</h3>' + steps(2) + '<p id="ckMsg"><span class="spin"></span> 正在确认登录并完成添加（不读取额度、不发测试消息）…</p><div class="foot"><button id="ckDone">完成</button></div>');
+  $("#ckDone").onclick = () => { delete $("#modal").dataset.sticky; closeModal(); refresh(); };
+  api("/accounts/" + name + "/check", {body: {enable_if_ok: true, light: true}}).then(r => {
+    if (r.ok) $("#ckMsg").innerHTML = '<span style="color:var(--ok)">✔ 登录正常，已经开启。</span><br><span class="small mute">未自动读取额度；点击账号卡片上的「刷新额度」即可查看。要真发一句话试，可以点「检测」。</span>';
+    else if (r.verify_url) $("#ckMsg").innerHTML = '<span class="err">Google 要求验证这个账号。</span> <a href="' + esc(r.verify_url) + '" target="_blank" rel="noopener">打开验证页面</a>，验证完在账号卡片上点「检测」，再打开开关。';
+    else $("#ckMsg").innerHTML = '<span class="err">' + esc(r.message) + "</span><br>账号先保持关闭，处理好后在卡片上点「检测」，再打开开关。";
+    refresh();
+  }).catch(err => { $("#ckMsg").innerHTML = '<span class="err">' + esc(err.message) + "</span>"; });
+}
+
+// ---------- top buttons
+async function topAction(what, btn) {
+  try {
+    if (what === "add") addModal();
+    if (what === "logout") { await api("/logout", {body: {}}); showLogin(); }
+    if (what === "quotaAll") { await busy(btn, () => api("/quota-all", {body: {}})); toast("全部额度已刷新", "ok"); refresh(); }
+    if (what === "connect") await connectModal();
+    if (what === "proxies") await proxiesModal();
+    if (what === "test") await testModal();
+    if (what === "settings") settingsModal();
+  } catch (err) { toast(err.message, "bad"); }
+}
+
+const PXS = {in_use: "使用中", replaced: "已换下", deleted: "账号已删除", other: "其它地方在用"};
+async function proxyTable(compact) {
+  const rows = (await api("/proxies")).proxies;
+  if (!rows.length) return '<p class="mute small">还没有用过任何代理。</p>';
+  const dup = rows.filter(r => r.shared_with.length).length;
+  return (dup ? '<p class="small err">标红的代理（或出口 IP）被不止一个账号用过：Google 可能把这些账号当成同一个人。</p>' : "") +
+    '<div style="overflow:auto;max-height:' + (compact ? "220px" : "60vh") + '"><table style="width:100%;border-collapse:collapse;font-size:12.5px">' +
+    '<tr class="mute" style="text-align:left"><th style="padding:4px">代理（不含密码）</th><th>出口 IP</th><th>用在</th><th>状态</th><th>首次使用</th></tr>' +
+    rows.map(r => '<tr style="border-top:1px solid var(--line)' + (r.shared_with.length ? ";color:var(--bad)" : "") + '">' +
+      '<td style="padding:5px 4px;word-break:break-all"><code>' + esc(r.proxy) + "</code>" + (r.shared_with.length ? '<div class="small">也被 ' + esc(r.shared_with.join("、")) + " 用过</div>" : "") + "</td>" +
+      "<td>" + esc(r.ip || "?") + (r.country ? " " + esc(r.country) : "") + "</td><td>" + esc(r.where) + "</td><td>" + esc(PXS[r.status] || r.status) + "</td>" +
+      '<td class="mute">' + (r.at ? esc(new Date(r.at * 1000).toLocaleDateString()) : "") + "</td></tr>").join("") + "</table></div>";
+}
+
+async function proxiesModal() {
+  openModal('<h3>代理记录</h3><p class="small mute">这个网关上用过的每一个代理：账号现在用的、换下来的、已删除账号用过的，以及记录在案的其它服务器在用的。给新账号挑代理时，避开这里已有的（尤其是标红的）。</p>' +
+    '<div id="pxTable"><span class="spin"></span></div><div class="foot"><button onclick="closeModal()">关闭</button></div>');
+  $("#pxTable").innerHTML = await proxyTable(false);
+}
+
+async function connectModal() {
+  CONNECT = await api("/connect");
+  const c = CONNECT, mask = c.key.slice(0, 6) + "••••••••" + c.key.slice(-4);
+  const codex = 'model_provider = "acpant"\nmodel = "' + c.default_model + '"\n\n[model_providers.acpant]\nname = "ACP-Ant"\nbase_url = "' + c.openai + '"\nenv_key = "ACPANT_KEY"\nwire_api = "responses"';
+  const curl = "curl " + c.openai + "/chat/completions \\\n  -H \"Authorization: Bearer 你的密钥\" -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"" + c.default_model + "\",\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}]}'";
+  openModal('<h3>接入信息</h3><p class="small mute">任何支持 OpenAI 或 Anthropic 接口的软件（Codex、PI-Desktop、Cline、OpenCode、LangChain…）填下面三样就能用。</p>' +
+    '<div class="kv"><span class="mute">OpenAI 接口</span><code>' + esc(c.openai) + '</code><button onclick="copy(CONNECT.openai)">复制</button></div>' +
+    '<div class="kv"><span class="mute">Anthropic 接口</span><code>' + esc(c.anthropic) + '</code><button onclick="copy(CONNECT.anthropic)">复制</button></div>' +
+    '<div class="kv"><span class="mute">密钥</span><code id="keyShow">' + esc(mask) + '</code><span><button onclick="keyShow.textContent=CONNECT.key">显示</button> <button onclick="copy(CONNECT.key)">复制</button></span></div>' +
+    '<div class="kv"><span class="mute">推荐模型</span><code>' + esc(c.default_model) + '</code><button onclick="copy(CONNECT.default_model)">复制</button></div>' +
+    '<div class="field"><label>全部模型名（点一下复制；结尾 -low / -medium / -high 是思考档位）</label><div class="chips">' + c.models.map(m => '<span class="chip" onclick="copy(\'' + esc(m) + '\')">' + esc(m) + "</span>").join("") + "</div></div>" +
+    '<div class="field"><label>Codex（~/.codex 里的配置；密钥放在环境变量 ACPANT_KEY）</label><pre>' + esc(codex) + '</pre></div>' +
+    '<div class="field"><label>PI-Desktop / Cline / Cherry Studio 等</label><pre>供应商类型：OpenAI 兼容\nBase URL：' + esc(c.openai) + '\nAPI Key：上面的密钥\n模型：' + esc(c.default_model) + '</pre></div>' +
+    '<div class="field"><label>命令行测试</label><pre>' + esc(curl) + '</pre></div><div class="foot"><button onclick="closeModal()">关闭</button></div>');
+}
+
+async function testModal() {
+  if (!CONNECT) CONNECT = await api("/connect");
+  openModal('<h3>在线测试</h3><div class="field"><label>模型</label><select id="tsModel">' + CONNECT.models.map(m => '<option' + (m === CONNECT.default_model ? " selected" : "") + ">" + esc(m) + "</option>").join("") + '</select></div>' +
+    '<div class="field"><label>发送内容</label><textarea id="tsPrompt">用一句话介绍你自己。</textarea></div><div id="tsOut"></div><div class="foot"><button onclick="closeModal()">关闭</button><button class="primary" id="tsGo">发送</button></div>');
+  $("#tsGo").onclick = async e => {
+    $("#tsOut").innerHTML = "";
+    try { const r = await busy(e.target, () => api("/test", {body: {model: $("#tsModel").value, prompt: $("#tsPrompt").value}}));
+      $("#tsOut").innerHTML = r.ok ? '<p class="small mute">' + (r.source === "aistudio" ? "AI Studio" : "Antigravity") + " · 账号 " + esc(r.account) + " · " + r.seconds + " 秒</p><pre>" + esc(r.text) + "</pre>" : '<p class="err">' + esc(kindText(r.error)) + "</p>"; refresh(); }
+    catch (err) { $("#tsOut").innerHTML = '<p class="err">' + esc(err.message) + "</p>"; }
+  };
+}
+
+function notesHtml(notes) {
+  if (!notes || !notes.length) return "";
+  return '<div class="card" style="max-height:260px;overflow:auto;margin:8px 0">' + notes.map(n =>
+    '<div style="margin-bottom:8px"><b>v' + esc(n.version) + "</b>" + (n.title ? ' <span class="mute small">' + esc(n.title) + "</span>" : "") +
+    n.lines.map(l => '<div class="small">' + esc(l.replace(/^\s*[-*]\s*/, "• ")) + "</div>").join("") + "</div>").join("") + "</div>";
+}
+function manualHtml(u) {
+  const src = u.src || "你 git clone 下来的 ACP-Ant 目录";
+  if (u.why === "docker") return '<p class="small">这是 Docker 版。在服务器上 <code>docker-compose.yml</code> 所在的目录运行：</p><pre class="small">git pull && docker compose up -d --build</pre><p class="small mute">账号、密钥、面板密码都在数据卷里，不受影响。</p>';
+  if (u.why === "pinned") return '<p class="small">这台网关带有本机的双源融合改动（' + esc(u.pin) + '），所以不会自动更新，以免被官方版本覆盖。要升级，请在服务器上运行（会先合并、检查，通过才替换，失败保持现状）：</p><pre class="small">' + esc(u.pin_update || "见安装目录下的 FUSION.md") + "</pre>";
+  const flag = u.mode === "user" ? " --user" : "";
+  return '<p class="small">这台不能在面板里一键更新（' + esc({nogit: "源码目录不是 git 仓库", nosystemd: "网关不是由 systemd 服务启动的", manual: "不是用 install.sh 安装的"}[u.why] || u.why) +
+    '）。在服务器上运行：</p><pre class="small">cd ' + esc(src) + " && git pull && ./install.sh" + flag + '</pre><p class="small mute">重新运行 install.sh 就是升级：保留 gateway.env、账号、面板密码和统计。</p>';
+}
+let UPD_TIMER = null;
+async function updateModal() {
+  let u;
+  try { u = await api("/update"); } catch (e) { toast(e.message, "bad"); return; }
+  const busyNow = u.state === "running" || u.state === "restarting";
+  openModal("<h3>版本更新</h3>" +
+    '<p class="small">当前版本 <b>v' + esc(u.current) + "</b>" + (u.latest ? " · GitHub 最新 <b>v" + esc(u.latest) + "</b>" : "") +
+    (u.checked_at ? ' <span class="mute">（' + esc(ago(u.checked_at)) + "检查）</span>" : "") + "</p>" +
+    (u.error ? '<p class="small err">' + esc(u.error) + "</p>" : "") +
+    (u.available ? notesHtml(u.notes) : (u.latest ? '<p class="small" style="color:var(--ok)">已经是最新版本。</p>' : "")) +
+    (u.available && !busyNow ? (u.can_apply ? '<p class="small mute">「立即更新」会从 GitHub 拉取最新代码、装好依赖，等正在处理的请求做完后自动重启网关（一般 1 分钟内）。账号、密钥、面板密码和统计都保留。</p>' : manualHtml(u)) : "") +
+    '<pre class="small" id="updLog" style="max-height:220px;overflow:auto;white-space:pre-wrap;display:' + (u.log ? "block" : "none") + '">' + esc(u.log || "") + "</pre>" +
+    '<div class="foot"><button id="updCheck">立即检查</button>' + (u.available && u.can_apply && !busyNow ? '<button class="primary" id="updApply">立即更新</button>' : "") +
+    '<button onclick="closeModal()">关闭</button></div>');
+  $("#updCheck").onclick = async e => { try { await busy(e.target, () => api("/update/check", {body: {}})); await refresh(); updateModal(); } catch (err) { toast(err.message, "bad"); } };
+  if ($("#updApply")) $("#updApply").onclick = async e => {
+    if (!confirm("现在更新到 v" + u.latest + "？更新完网关会自动重启一次。")) return;
+    try { await busy(e.target, () => api("/update/apply", {body: {}})); followUpdate(u.current); } catch (err) { toast(err.message, "bad"); }
+  };
+  if (busyNow) followUpdate(u.current);
+}
+function followUpdate(fromVersion) {
+  clearInterval(UPD_TIMER);
+  const t0 = Date.now();
+  UPD_TIMER = setInterval(async () => {
+    try {
+      const u = await api("/update");
+      const log = $("#updLog");
+      if (log) { log.style.display = "block"; log.textContent = u.log || "正在开始…"; log.scrollTop = log.scrollHeight; }
+      if (u.current !== fromVersion) { clearInterval(UPD_TIMER); toast("已更新到 v" + u.current, "ok"); closeModal(); refresh(); return; }
+      if (u.state === "failed") { clearInterval(UPD_TIMER); toast("更新失败，网关还在用 v" + fromVersion + "（看窗口里的日志）", "bad"); }
+    } catch (e) { const log = $("#updLog"); if (log) log.textContent += "\n…网关正在重启"; }
+    if (Date.now() - t0 > 20 * 60 * 1000) clearInterval(UPD_TIMER);
+  }, 2500);
+}
+
+function settingsModal() {
+  const s = DATA.settings, srv = DATA.server, u = DATA.update || {};
+  openModal('<h3>设置</h3><h4 style="margin:6px 0">版本更新</h4>' +
+    '<p class="small">当前版本 <b>v' + esc(srv.version) + "</b>" + (u.latest ? (u.available ? ' · <span class="err">有新版本 v' + esc(u.latest) + "</span>" : " · 已是最新") : "") +
+    (u.checked_at ? ' <span class="mute">（' + esc(ago(u.checked_at)) + "检查）</span>" : "") + "</p>" +
+    '<label><input type="checkbox" id="stUpd" style="width:auto"' + (s.update_check !== false ? " checked" : "") + (u.every_hours > 0 ? "" : " disabled") + "> 自动检查新版本（每 " + (u.every_hours || 6) + " 小时读一次 GitHub 上的更新日志，不上传任何数据）</label>" +
+    '<div class="foot" style="justify-content:flex-start"><button id="stUpdSave">保存</button><button id="stUpdOpen">检查 / 更新…</button></div>' +
+    '<h4 style="margin:18px 0 6px">同时请求数</h4>' +
+    '<div class="field"><label>每个账号同时处理</label><select id="stPer">' + Array.from({length: 10}, (_, i) => i + 1).map(n => '<option value="' + n + '"' + (n === srv.per_account ? " selected" : "") + ">" + n + " 个" + (n === srv.per_account_default ? "（默认）" : "") + "</option>").join("") + "</select></div>" +
+    '<p class="small mute">现在 ' + srv.usable + " 个可用账号 × " + srv.per_account + " = 同时最多 " + srv.usable * srv.per_account + ' 个请求。超出的请求<b>排队，不报错</b>：哪个账号先空出来就交给哪个。Codex 等写代码的工具一次只占 1 个位子。' +
+    'Google 没有公布同一账号同时几个请求的上限，真正的限制是额度；调高后如果常看到「限流 / 429」，就调回来。保存后立即生效。</p>' +
+    '<div class="foot" style="justify-content:flex-start"><button class="primary" id="stPerSave">保存同时请求数</button></div>' +
+    '<h4 style="margin:18px 0 6px">自动巡检（保活）</h4>' +
+    '<label><input type="checkbox" id="stAuto" style="width:auto"' + (s.auto_check ? " checked" : "") + '> 定期检查每个开启的账号</label>' +
+    '<div class="field"><label>间隔</label><select id="stHours">' + [1, 2, 3, 6, 12, 24].map(h => '<option value="' + h + '"' + (h === s.check_hours ? " selected" : "") + ">每 " + h + " 小时</option>").join("") + '</select></div>' +
+    '<p class="small mute">巡检就是读一次额度：<b>不消耗额度</b>，顺便刷新 Google 登录令牌、确认代理和登录都还正常。发现登录失效会把账号标成「需要重新登录」，不再派活给它。</p>' +
+    '<label><input type="checkbox" id="stPrompt" style="width:auto"' + (s.prompt_check ? " checked" : "") + '> 每天再用每个账号真发一句话</label>' +
+    '<p class="small mute">能提前发现「Google 要求验证」（读额度发现不了这种情况），每个账号每天消耗一次极小的额度。不开也没关系：真有请求碰到时，网关会自动换号，并在卡片上显示验证按钮。</p>' +
+    '<div class="foot" style="justify-content:flex-start"><button class="primary" id="stSave">保存巡检设置</button></div>' +
+    '<h4 style="margin:18px 0 6px">修改面板密码</h4><div class="field"><input id="pwOld" type="password" placeholder="原密码"></div><div class="field"><input id="pwNew" type="password" placeholder="新密码（至少 8 位）"></div>' +
+    '<div class="foot" style="justify-content:flex-start"><button id="pwSave">修改密码</button></div><div class="foot"><button onclick="closeModal()">关闭</button></div>');
+  $("#stSave").onclick = async e => { try { await busy(e.target, () => api("/settings", {body: {auto_check: $("#stAuto").checked, check_hours: +$("#stHours").value, prompt_check: $("#stPrompt").checked}})); toast("巡检设置已保存", "ok"); refresh(); } catch (err) { toast(err.message, "bad"); } };
+  $("#stUpdSave").onclick = async e => { try { await busy(e.target, () => api("/settings", {body: {update_check: $("#stUpd").checked}})); toast("已保存", "ok"); refresh(); } catch (err) { toast(err.message, "bad"); } };
+  $("#stUpdOpen").onclick = () => updateModal();
+  $("#stPerSave").onclick = async e => { try { await busy(e.target, () => api("/settings", {body: {per_account: +$("#stPer").value}})); toast("已保存，立即生效", "ok"); closeModal(); refresh(); } catch (err) { toast(err.message, "bad"); } };
+  $("#pwSave").onclick = async e => { try { await busy(e.target, () => api("/password", {body: {old: $("#pwOld").value, new: $("#pwNew").value}})); toast("密码已修改，其它设备上的登录已退出", "ok"); closeModal(); refresh(); } catch (err) { toast(err.message, "bad"); } };
+}
+
+api("/overview").then(() => start()).catch(() => showLogin());
+</script>
+</body>
+</html>
